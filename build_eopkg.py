@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""
+build_eopkg.py — Builds a .eopkg for easy-video-compressor in the exact Solus
+binary format (ZIP with metadata.xml + files.xml + install.tar.xz).
+
+Pure file package — no COMAR scripts.
+"""
+import hashlib
+import io
+import sys
+import tarfile
+import zipfile
+from datetime import date
+from pathlib import Path
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Configuration
+# ──────────────────────────────────────────────────────────────────────────────
+SRC_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+OUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else SRC_DIR
+
+PACKAGE_NAME   = "easy-video-compressor"
+VERSION        = "0.1.0"   # must match version in Cargo.toml
+RELEASE        = 1         # bump on every republish — pisi compares ONLY the release
+DIST_RELEASE   = 1
+ARCH           = "x86_64"
+DIST_NAME      = "Solus"
+BUILD_HOST     = "solus-local"
+HOME_PAGE      = "https://depoa.julien68.fr/Linuxon/easy-video-compressor"
+PACKAGER_NAME  = "Julien"
+PACKAGER_EMAIL = "julien_solus@use.startmail.com"
+PART_OF        = "audiovideo"
+
+# Files to include in the package.
+# Each entry: (relative_path_in_root, source_path_relative_to_SRC_DIR, mode)
+FILE_LIST = [
+    ("usr/bin/easy-video-compressor",                        "target/release/easy-video-compressor", 0o755),
+    ("usr/share/applications/easy-video-compressor.desktop", "easy-video-compressor.desktop",         0o644),
+    ("usr/share/doc/easy-video-compressor/README.md",        "README.md",                            0o644),
+    ("usr/share/licenses/easy-video-compressor/LICENSE",     "LICENSE",                              0o644),
+]
+
+# Real runtime deps: the app links Qt6 dynamically and shells out to
+# ffmpeg/ffprobe. Resolvable when the installer has repo access (the user's
+# Solus VM does); prerequisites are also documented in README.md.
+RUNTIME_DEPS = ["qt6-base-gui", "ffmpeg"]
+
+OUT_FILENAME = f"{PACKAGE_NAME}-{VERSION}-{RELEASE}-{DIST_RELEASE}-{ARCH}.eopkg"
+
+# English metadata — ASCII only (eopkg info crashes on non-ASCII under a
+# POSIX locale).
+_EN_SUMMARY = ("Simple video re-encoder: target file size, forced resolution "
+               "and FPS, and scene cutting (tinyvid clone)")
+_EN_DESCRIPTION = """easy-video-compressor is a simple video re-encoder, a Rust / Qt6
+clone of tinyvid. Two tabs: Compress targets a file size in MB and computes
+the video bitrate automatically from the duration, with optional forced
+resolution (width) and forced FPS, adjustable quality preset and audio
+bitrate. Cut lets you select segments to keep, browse an image-by-image
+preview of the video, and produce a file containing only the kept segments,
+re-encoded frame-accurately (trim + concat filter). Media processing relies
+on ffmpeg / ffprobe (auto-detected). The UI is 100% Qt6 (qtrs crate).
+Requires ffmpeg and Qt6 (qt6-base-gui on Solus)."""
+
+# French metadata — accents preserved (template encodes UTF-8; never passed
+# through an ascii-replace helper).
+_FR_SUMMARY = ("Ré-encodeur vidéo simple : taille de fichier cible, résolution "
+               "et FPS imposés, et découpe de scènes (clone de tinyvid)")
+_FR_DESCRIPTION = """easy-video-compressor est un ré-encodeur vidéo simple, clone de
+tinyvid en Rust / Qt6. Deux onglets : Compresser vise une taille de fichier en
+Mo et calcule tout seul le débit vidéo à partir de la durée, avec en option une
+résolution imposée (largeur) et des FPS imposés, préréglage de qualité et débit
+audio réglables. Couper permet de sélectionner des passages à conserver, de
+parcourir un aperçu image par image de la vidéo, et de produire un fichier
+contenant uniquement les passages retenus, ré-encodés avec précision (filtre
+trim + concat). Le traitement média s'appuie sur ffmpeg / ffprobe
+(détection automatique). L'interface est 100 % Qt6 (crate qtrs). Nécessite
+ffmpeg et Qt6 (qt6-base-gui sur Solus)."""
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ──────────────────────────────────────────────────────────────────────────────
+def sha1_hex(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def file_type_for(path: str) -> str:
+    """Return the eopkg file type for a given absolute path (no leading /)."""
+    if path.startswith("usr/bin/") or path.startswith("usr/local/bin/") or path.startswith("bin/"):
+        return "executable"
+    if path.startswith("usr/libexec/") or path.startswith("usr/sbin/") or path.startswith("sbin/"):
+        return "executable"
+    if path.startswith("usr/include/"):
+        return "header"
+    if path.startswith("usr/lib/"):
+        return "library"
+    if path.startswith("usr/share/man/"):
+        return "man"
+    if path.startswith("usr/share/info/"):
+        return "info"
+    if path.startswith("usr/share/locale/"):
+        return "localedata"
+    if path.startswith("usr/share/doc/") or path.startswith("usr/share/gtk-doc/") or path.startswith("usr/share/help/"):
+        return "doc"
+    if path.startswith("usr/lib/pkgconfig/") or path.startswith("usr/lib32/pkgconfig/") or path.startswith("usr/lib64/pkgconfig/"):
+        return "data"
+    if path.startswith("etc/"):
+        return "config"
+    return "data"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Build
+# ──────────────────────────────────────────────────────────────────────────────
+def build():
+    out_path = OUT_DIR / OUT_FILENAME
+    print(f"Building: {out_path}")
+
+    # ── Collect file contents ────────────────────────────────────────────────
+    file_entries = []  # list of (dest_path, bytes, mode)
+    for dest_path, src_rel, mode in FILE_LIST:
+        src = SRC_DIR / src_rel
+        if not src.exists():
+            print(f"  ERROR: source file not found: {src}", file=sys.stderr)
+            sys.exit(1)
+        data = src.read_bytes()
+        file_entries.append((dest_path, data, mode))
+        print(f"  + {dest_path}  ({len(data)} bytes, mode {oct(mode)})")
+
+    # ── Build install.tar.xz ─────────────────────────────────────────────────
+    # Only regular files, no directory entries, paths relative (no ./).
+    # Do NOT set info.type (shadows TarInfo.copy and breaks tarfile).
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:xz") as tar:
+        for dest_path, data, mode in file_entries:
+            info = tarfile.TarInfo(name=dest_path)
+            info.size = len(data)
+            info.mode = mode
+            info.uid = 0
+            info.gid = 0
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(data))
+    install_tar_xz = tar_buf.getvalue()
+    print(f"  install.tar.xz: {len(install_tar_xz)} bytes")
+
+    # ── Build files.xml ──────────────────────────────────────────────────────
+    files_parts = ['<Files>']
+    for dest_path, data, mode in file_entries:
+        ftype = file_type_for(dest_path)
+        mode_str = f"{mode:04o}"
+        h = sha1_hex(data)
+        files_parts.append("  <File>")
+        files_parts.append(f"    <Path>{dest_path}</Path>")
+        files_parts.append(f"    <Type>{ftype}</Type>")
+        files_parts.append(f"    <Size>{len(data)}</Size>")
+        files_parts.append(f"    <Uid>0</Uid>")
+        files_parts.append(f"    <Gid>0</Gid>")
+        files_parts.append(f"    <Mode>{mode_str}</Mode>")
+        files_parts.append(f"    <Hash>{h}</Hash>")
+        files_parts.append("  </File>")
+    files_parts.append("</Files>")
+    files_xml = "\n".join(files_parts).encode("utf-8")
+    print(f"  files.xml: {len(files_xml)} bytes")
+
+    # ── Build metadata.xml ───────────────────────────────────────────────────
+    today = date.today().isoformat()
+    installed_size = sum(len(data) for _, data, _ in file_entries)
+
+    deps_xml = ""
+    if RUNTIME_DEPS:
+        deps_xml = "        <RuntimeDependencies>\n"
+        for dep in RUNTIME_DEPS:
+            deps_xml += f"            <Dependency>{dep}</Dependency>\n"
+        deps_xml += "        </RuntimeDependencies>\n"
+
+    def a(s: str) -> str:
+        return s.encode("ascii", "replace").decode("ascii")
+
+    metadata_xml = f"""<PISI>
+    <Source>
+        <Name>{PACKAGE_NAME}</Name>
+        <Homepage>{HOME_PAGE}</Homepage>
+        <Packager>
+            <Name>{PACKAGER_NAME}</Name>
+            <Email>{PACKAGER_EMAIL}</Email>
+        </Packager>
+    </Source>
+    <Package>
+        <Name>{PACKAGE_NAME}</Name>
+        <Summary xml:lang="en">{a(_EN_SUMMARY)}</Summary>
+        <Description xml:lang="en">{a(_EN_DESCRIPTION)}</Description>
+        <Summary xml:lang="fr">{_FR_SUMMARY}</Summary>
+        <Description xml:lang="fr">{_FR_DESCRIPTION}</Description>
+        <PartOf>{PART_OF}</PartOf>
+        <License>GPL-3.0-or-later</License>
+{deps_xml}        <History>
+            <Update release="{RELEASE}">
+                <Date>{today}</Date>
+                <Version>{VERSION}</Version>
+                <Comment>{PACKAGE_NAME} {VERSION} initial package</Comment>
+                <Name>{PACKAGER_NAME}</Name>
+                <Email>{PACKAGER_EMAIL}</Email>
+            </Update>
+        </History>
+        <BuildHost>{BUILD_HOST}</BuildHost>
+        <Distribution>{DIST_NAME}</Distribution>
+        <DistributionRelease>{DIST_RELEASE}</DistributionRelease>
+        <Architecture>{ARCH}</Architecture>
+        <InstalledSize>{installed_size}</InstalledSize>
+        <PackageFormat>1.2</PackageFormat>
+        <Source>
+            <Name>{PACKAGE_NAME}</Name>
+            <Homepage>{HOME_PAGE}</Homepage>
+            <Packager>
+                <Name>{PACKAGER_NAME}</Name>
+                <Email>{PACKAGER_EMAIL}</Email>
+            </Packager>
+        </Source>
+    </Package>
+</PISI>""".encode("utf-8")
+    print(f"  metadata.xml: {len(metadata_xml)} bytes")
+
+    # ── Assemble ZIP ─────────────────────────────────────────────────────────
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("metadata.xml", metadata_xml)
+        zf.writestr("files.xml", files_xml)
+        zf.writestr("install.tar.xz", install_tar_xz)
+
+    size = out_path.stat().st_size
+    print(f"\n  ✓ {out_path}  ({size} bytes)")
+    print(f"  SHA1: {sha1_hex(out_path.read_bytes())}")
+    return str(out_path)
+
+
+if __name__ == "__main__":
+    build()

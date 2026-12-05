@@ -1,0 +1,18 @@
+[package]
+name = "easy-video-compressor"
+version = "0.1.0"
+edition = "2021"
+description = "Ré-encodeur vidéo simple : taille cible, résolution, FPS et découpe de scènes (clone de tinyvid)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+qtrs = "0.5.9"
+cxx = "1.0"
+
+[build-dependencies]
+cxx-build = "1.0"
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1

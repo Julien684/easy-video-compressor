@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Easy Video Compressor
+GenericName=Video Compressor
+Comment=Re-encode videos to a target size, force resolution and FPS, cut scenes
+Comment[fr]=Ré-encodez vos vidéos vers une taille cible, forcez résolution et FPS, coupez des scènes
+Exec=easy-video-compressor
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;
+StartupNotify=true
