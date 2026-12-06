@@ -30,13 +30,23 @@ micro-bridge cxx pour le lecteur vidéo (qtrs n'expose pas Qt Multimedia).
 
 ## Installation (Solus)
 
-Paquet `.eopkg` (release `v0.3.1`) :
+### Via le dépôt eopkg
+
+```bash
+sudo eopkg add-repo linuxon https://depoa.julien68.fr/Linuxon/eopkg-repo/raw/branch/main/eopkg-index.xml
+sudo eopkg update-repo
+sudo eopkg install easy-video-compressor
+```
+
+### Paquet `.eopkg` direct (release `v0.3.1`)
 
 ```bash
 sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-0.3.1-1-1-x86_64.eopkg
 ```
 
-Ou le binaire nu (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
+### Binaire nu
+
+(sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
 curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-x86_64-linux-gnu
