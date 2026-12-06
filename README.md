@@ -33,7 +33,7 @@ micro-bridge cxx pour le lecteur vidéo (qtrs n'expose pas Qt Multimedia).
 ### Via le dépôt eopkg
 
 ```bash
-sudo eopkg add-repo linuxon https://depoa.julien68.fr/Linuxon/eopkg-repo/raw/branch/main/eopkg-index.xml
+sudo eopkg add-repo linuxon https://raw.githubusercontent.com/Julien684/eopkg-repo/main/eopkg-index.xml
 sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
@@ -41,7 +41,7 @@ sudo eopkg install easy-video-compressor
 ### Paquet `.eopkg` direct (release `v0.3.1`)
 
 ```bash
-sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-0.3.1-1-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-0.3.1-1-1-x86_64.eopkg
 ```
 
 ### Binaire nu
@@ -49,7 +49,7 @@ sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/relea
 (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
-curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
@@ -104,7 +104,7 @@ The UI is 100% Qt6 (the `qtrs` crate), with a tiny cxx bridge for the video play
 ### Via the eopkg repository
 
 ```bash
-sudo eopkg add-repo linuxon https://depoa.julien68.fr/Linuxon/eopkg-repo/raw/branch/main/eopkg-index.xml
+sudo eopkg add-repo linuxon https://raw.githubusercontent.com/Julien684/eopkg-repo/main/eopkg-index.xml
 sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
@@ -112,7 +112,7 @@ sudo eopkg install easy-video-compressor
 ### Direct `.eopkg` package (release `v0.3.1`)
 
 ```bash
-sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-0.3.1-1-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-0.3.1-1-1-x86_64.eopkg
 ```
 
 ### Bare binary
@@ -120,7 +120,7 @@ sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/relea
 (no install, needs Qt6 + Multimedia + ffmpeg present):
 
 ```bash
-curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
