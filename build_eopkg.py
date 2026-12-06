@@ -20,7 +20,7 @@ SRC_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
 OUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else SRC_DIR
 
 PACKAGE_NAME   = "easy-video-compressor"
-VERSION        = "0.3.0"   # must match version in Cargo.toml
+VERSION        = "0.3.1"   # must match version in Cargo.toml
 RELEASE        = 1         # bump on every republish — pisi compares ONLY the release
 DIST_RELEASE   = 1
 ARCH           = "x86_64"
@@ -36,8 +36,14 @@ PART_OF        = "audiovideo"
 FILE_LIST = [
     ("usr/bin/easy-video-compressor",                        "target/release/easy-video-compressor", 0o755),
     ("usr/share/applications/easy-video-compressor.desktop", "easy-video-compressor.desktop",         0o644),
+    ("usr/share/icons/hicolor/128x128/apps/easy-video-compressor.png", "assets/easy-video-compressor-128.png", 0o644),
+    ("usr/share/icons/hicolor/48x48/apps/easy-video-compressor.png",   "assets/easy-video-compressor-48.png",  0o644),
+    ("usr/share/icons/hicolor/24x24/apps/easy-video-compressor.png",   "assets/easy-video-compressor-24.png",  0o644),
     ("usr/share/doc/easy-video-compressor/README.md",        "README.md",                            0o644),
+    ("usr/share/doc/easy-video-compressor/assets/easy-video-compressor-128.png", "assets/easy-video-compressor-128.png", 0o644),
+    ("usr/share/doc/easy-video-compressor/assets/screenshot.png", "assets/screenshot.png", 0o644),
     ("usr/share/licenses/easy-video-compressor/LICENSE",     "LICENSE",                              0o644),
+    ("usr/share/metainfo/fr.julien68.EasyVideoCompressor.metainfo.xml", "fr.julien68.EasyVideoCompressor.metainfo.xml", 0o644),
 ]
 
 # Real runtime deps: the app links Qt6 dynamically (incl. Multimedia for the

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2b3a67"/>
+      <stop offset="100%" stop-color="#121a2e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cfe0ff"/>
+    </linearGradient>
+  </defs>
+
+  <!-- fond arrondi -->
+  <rect x="4" y="4" width="120" height="120" rx="26" ry="26" fill="url(#bg)"/>
+  <rect x="4" y="4" width="120" height="120" rx="26" ry="26"
+        fill="none" stroke="#4d6da8" stroke-width="3"/>
+
+  <!-- flèche de compression vers le bas (gauche) -->
+  <path d="M24 30 L24 52 L17 52 L30 68 L43 52 L36 52 L36 30 Z" fill="url(#accent)"/>
+  <!-- flèche de compression vers le bas (droite) -->
+  <path d="M92 30 L92 52 L85 52 L98 68 L111 52 L104 52 L104 30 Z" fill="url(#accent)"/>
+
+  <!-- triangle lecture (centre) -->
+  <path d="M54 46 L86 68 L54 90 Z" fill="url(#accent)"/>
+
+  <!-- barre de progression de ré-encodage -->
+  <rect x="26" y="98" width="76" height="10" rx="5" fill="#0c1322"/>
+  <rect x="26" y="98" width="48" height="10" rx="5" fill="#8fb3e6"/>
+</svg>

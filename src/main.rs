@@ -24,6 +24,7 @@ use qtbridge::qtbridge::{
 };
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -1452,6 +1453,39 @@ fn pump(state: &Rc<AppState>) {
 // Main
 // ============================================================
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Icône
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Chemin de l'icône de l'application (fenêtre + barre des tâches) :
+/// icône hicolor installée, puis repli à côté du binaire / dans le CWD
+/// (build de développement).
+fn resolve_icon() -> Option<String> {
+    let mut cands: Vec<String> = Vec::new();
+    for size in ["128x128", "48x48", "24x24"] {
+        cands.push(format!(
+            "/usr/share/icons/hicolor/{size}/apps/easy-video-compressor.png"
+        ));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("easy-video-compressor-128.png").to_string_lossy().to_string());
+            if let Some(up2) = dir.parent().and_then(|p| p.parent()) {
+                cands.push(
+                    up2.join("assets/easy-video-compressor-128.png")
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join("assets/easy-video-compressor-128.png").to_string_lossy().to_string());
+        cands.push(cwd.join("easy-video-compressor-128.png").to_string_lossy().to_string());
+    }
+    cands.into_iter().find(|p| Path::new(p).exists())
+}
+
 fn main() {
     // Mode CLI --selftest (pas de Qt) pour valider le moteur ffmpeg.
     let args: Vec<String> = std::env::args().collect();
@@ -1462,6 +1496,9 @@ fn main() {
 
     // Règle 0 : Application::new() AVANT tout widget.
     let app = Application::new();
+    if let Some(icon) = resolve_icon() {
+        app.set_icon(&icon);
+    }
 
     let (tx, rx) = channel::<WorkerMsg>();
     let (cmd_tx, cmd_rx) = channel::<WorkerCmd>();
