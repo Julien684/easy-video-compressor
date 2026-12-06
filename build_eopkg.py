@@ -20,7 +20,7 @@ SRC_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
 OUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else SRC_DIR
 
 PACKAGE_NAME   = "easy-video-compressor"
-VERSION        = "0.2.0"   # must match version in Cargo.toml
+VERSION        = "0.3.0"   # must match version in Cargo.toml
 RELEASE        = 1         # bump on every republish — pisi compares ONLY the release
 DIST_RELEASE   = 1
 ARCH           = "x86_64"
@@ -50,38 +50,42 @@ OUT_FILENAME = f"{PACKAGE_NAME}-{VERSION}-{RELEASE}-{DIST_RELEASE}-{ARCH}.eopkg"
 
 # English metadata — ASCII only (eopkg info crashes on non-ASCII under a
 # POSIX locale).
-_EN_SUMMARY = ("Simple video re-encoder: target file size, forced resolution "
-               "and FPS, embedded player and scene cutting (tinyvid clone)")
+_EN_SUMMARY = ("Simple video re-encoder: target file size, resolution presets, "
+               "FPS, GPU encoding, embedded player and scene cutting (tinyvid clone)")
 _EN_DESCRIPTION = """easy-video-compressor is a simple video re-encoder, a Rust / Qt6
 clone of tinyvid. Two tabs: Compress targets a file size in MB and computes
 the video bitrate automatically from the duration, with optional forced
-resolution (width), an optional keep-aspect-ratio option (height derived,
-kept even for h264), forced FPS, adjustable quality preset and audio
+resolution (width), resolution presets (4K, 1080p, 720p, 480p), a keep-aspect-
+ratio option with a dynamically updated height, forced FPS, GPU encoding
+(VAAPI, NVENC, QSV) or CPU (libx264), adjustable quality preset and audio
 bitrate, and a configurable output folder (defaults to the source folder,
 output named [name]-compresser.mp4). Cut provides an embedded video player
 (play/pause/stop, seek slider, timecode, volume) with mark start/end buttons,
 a segment list, and produces a file containing only the kept segments,
-re-encoded frame-accurately (trim + concat filter). Media processing relies
-on ffmpeg / ffprobe (auto-detected). The UI is 100% Qt6 (qtrs crate).
-Requires ffmpeg and Qt6 (qt6-base-gui and qt6-multimedia on Solus)."""
+re-encoded frame-accurately (trim + concat filter), on CPU or GPU. Media
+processing relies on ffmpeg / ffprobe (auto-detected). The UI is 100% Qt6
+(qtrs crate). Requires ffmpeg and Qt6 (qt6-base-gui and qt6-multimedia on
+Solus)."""
 
 # French metadata — accents preserved (template encodes UTF-8; never passed
 # through an ascii-replace helper).
-_FR_SUMMARY = ("Ré-encodeur vidéo simple : taille de fichier cible, résolution "
-               "et FPS imposés, lecteur embarqué et découpe de scènes (clone de tinyvid)")
+_FR_SUMMARY = ("Ré-encodeur vidéo simple : taille de fichier cible, préréglages "
+               "de résolution, FPS, GPU, lecteur embarqué et découpe de scènes")
 _FR_DESCRIPTION = """easy-video-compressor est un ré-encodeur vidéo simple, clone de
 tinyvid en Rust / Qt6. Deux onglets : Compresser vise une taille de fichier en
 Mo et calcule tout seul le débit vidéo à partir de la durée, avec en option une
-résolution imposée (largeur), une option de conservation du ratio (hauteur
-dérivée, arrondie au pair pour h264), des FPS imposés, un préréglage de qualité
-et un débit audio réglables, plus un dossier de sortie configurable (par défaut
-celui du fichier source, sortie nommée [nom]-compresser.mp4). Couper fournit
-un lecteur vidéo embarqué (lecture/pause/stop, slider de position, timecode,
-volume) avec des boutons de marquage début/fin, une liste de segments, et
-produit un fichier contenant uniquement les passages retenus, ré-encodés avec
-précision (filtre trim + concat). Le traitement média s'appuie sur ffmpeg /
-ffprobe (détection automatique). L'interface est 100 % Qt6 (crate qtrs).
-Nécessite ffmpeg et Qt6 (qt6-base-gui et qt6-multimedia sur Solus)."""
+résolution imposée (largeur), des préréglages de résolution (4K, 1080p, 720p,
+480p), une option de conservation du ratio avec hauteur mise à jour
+dynamiquement, des FPS imposés, un encodage GPU (VAAPI, NVENC, QSV) ou CPU
+(libx264), un préréglage de qualité et un débit audio réglables, plus un
+dossier de sortie configurable (par défaut celui du fichier source, sortie
+nommée [nom]-compresser.mp4). Couper fournit un lecteur vidéo embarqué
+(lecture/pause/stop, slider de position, timecode, volume) avec des boutons de
+marquage début/fin, une liste de segments, et produit un fichier contenant
+uniquement les passages retenus, ré-encodés avec précision (filtre trim +
+concat), sur CPU ou GPU. Le traitement média s'appuie sur ffmpeg / ffprobe
+(détection automatique). L'interface est 100 % Qt6 (crate qtrs). Nécessite
+ffmpeg et Qt6 (qt6-base-gui et qt6-multimedia sur Solus)."""
 
 
 # ──────────────────────────────────────────────────────────────────────────────

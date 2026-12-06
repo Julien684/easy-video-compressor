@@ -63,6 +63,8 @@ struct EncodeParams {
     keep_ratio: bool,
     audio_kbps: u32,
     preset: String,
+    /// Étiquette du moteur d'encodage (« CPU (libx264) », « VAAPI (…) »…).
+    gpu: String,
 }
 
 /// Paramètres de découpe, idem.
@@ -78,6 +80,7 @@ struct CutParams {
     fps: Option<u32>,
     keep_ratio: bool,
     audio_kbps: u32,
+    gpu: String,
 }
 
 /// Commandes envoyées au worker (découplage UI/threads — règle 30 :
@@ -104,6 +107,12 @@ struct AppState {
     use_res: RefCell<bool>,
     use_fps: RefCell<bool>,
     use_ratio: RefCell<bool>,
+    /// Moteur d'encodage choisi (« CPU (libx264) », « VAAPI (…) »…).
+    gpu: RefCell<String>,
+    /// Dimensions source (pour la hauteur dynamique du ratio).
+    src_dims: RefCell<Option<(u32, u32)>>,
+    /// Dernière valeur du champ largeur vue par la pompe (détection de changement).
+    last_width: RefCell<String>,
     // --- Onglet Couper ---
     cut_segments: RefCell<Vec<Segment>>,
     // --- Lecteur embarqué (thread UI uniquement) ---
@@ -137,6 +146,12 @@ struct AppState {
     fps_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     audio_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     preset_ptr: RefCell<Option<*mut ffi::QComboBox>>,
+    /// Menu déroulant des préréglages de résolution (4K, 1080p, …).
+    res_preset_ptr: RefCell<Option<*mut ffi::QComboBox>>,
+    /// Menu déroulant du moteur d'encodage (CPU/VAAPI/NVENC/QSV).
+    gpu_ptr: RefCell<Option<*mut ffi::QComboBox>>,
+    /// Case « Forcer la résolution » (cochée programmatiquement par un préréglage).
+    cb_res_ptr: RefCell<Option<*mut ffi::QCheckBox>>,
     start_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     end_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     seek_slider_ptr: RefCell<Option<*mut ffi::QSlider>>,
@@ -154,6 +169,9 @@ impl AppState {
             use_res: RefCell::new(false),
             use_fps: RefCell::new(false),
             use_ratio: RefCell::new(true),
+            gpu: RefCell::new("CPU (libx264)".to_string()),
+            src_dims: RefCell::new(None),
+            last_width: RefCell::new(String::new()),
             cut_segments: RefCell::new(Vec::new()),
             player: RefCell::new(0),
             player_dur_ms: RefCell::new(0),
@@ -175,6 +193,9 @@ impl AppState {
             fps_ptr: RefCell::new(None),
             audio_ptr: RefCell::new(None),
             preset_ptr: RefCell::new(None),
+            res_preset_ptr: RefCell::new(None),
+            gpu_ptr: RefCell::new(None),
+            cb_res_ptr: RefCell::new(None),
             start_ptr: RefCell::new(None),
             end_ptr: RefCell::new(None),
             seek_slider_ptr: RefCell::new(None),
@@ -285,6 +306,39 @@ unsafe fn read_line(ptr_opt: Option<*mut ffi::QLineEdit>) -> String {
     }
 }
 
+/// Recalcule la hauteur depuis la largeur quand « Conserver le ratio » est
+/// actif : hauteur = largeur × (hauteur source / largeur source), arrondie
+/// puis ajustée au pair (requis par h264). No-op si le ratio est désactivé,
+/// si les dimensions source sont inconnues ou si la largeur est invalide.
+fn update_height_from_width(state: &Rc<AppState>) {
+    if !*state.use_ratio.borrow() {
+        return;
+    }
+    let Some((sw, sh)) = *state.src_dims.borrow() else {
+        return;
+    };
+    if sw == 0 {
+        return;
+    }
+    let w_s = unsafe { read_line(*state.res_w_ptr.borrow()) };
+    let Ok(w) = w_s.trim().parse::<u32>() else {
+        return;
+    };
+    if w == 0 {
+        return;
+    }
+    let mut h = ((w as f64) * (sh as f64) / (sw as f64)).round() as u32;
+    if h % 2 != 0 {
+        h += 1;
+    }
+    if let Some(p) = *state.res_h_ptr.borrow() {
+        unsafe {
+            let_cxx_string!(c = h.to_string());
+            ffi::QLineEdit_setText(p, &c);
+        }
+    }
+}
+
 // ============================================================
 // Worker : ré-encodage (onglet Compresser)
 // ============================================================
@@ -329,6 +383,7 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
             fps: if p.use_fps { p.fps } else { None },
             audio_kbps: p.audio_kbps,
             preset: p.preset.clone(),
+            gpu: ffmpeg::GpuBackend::from_label(&p.gpu),
         };
 
         if video_bitrate > 0 {
@@ -420,12 +475,17 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
 
         let resolution = if p.use_res { p.res_w.zip(p.res_h) } else { None };
         let fps = if p.use_fps { p.fps } else { None };
-        let cf = ffmpeg::build_cut_filter(&p.segments, has_audio, resolution, p.keep_ratio, fps);
+        let gpu = ffmpeg::GpuBackend::from_label(&p.gpu);
+        let cf = ffmpeg::build_cut_filter(&p.segments, has_audio, resolution, p.keep_ratio, fps, gpu);
 
         let total_dur: f64 = p.segments.iter().map(|s| s.duration()).sum();
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]);
+        // VAAPI : décodage ET sortie décodeur sur le GPU (avant l'entrée).
+        if gpu == ffmpeg::GpuBackend::Vaapi {
+            cmd.args(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]);
+        }
         // IMPORTANT : `-i` AVANT `-filter_complex`/`-map`. Placer `-map` avant
         // l'entrée fait parser les options à l'entrée (erreur « Invalid argument »).
         cmd.arg("-i");
@@ -435,7 +495,11 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
         if let Some(ref al) = cf.audio_label {
             cmd.args(["-map", al]);
         }
-        cmd.args(["-c:v", "libx264", "-preset", "medium"]);
+        // Encodeur selon le moteur choisi ; `-preset` n'existe que pour libx264.
+        cmd.args(gpu.encoder_args(0));
+        if gpu == ffmpeg::GpuBackend::Cpu {
+            cmd.args(["-preset", "medium"]);
+        }
         if has_audio {
             cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", p.audio_kbps)]);
         }
@@ -650,6 +714,70 @@ fn build_ui(state: Rc<AppState>) -> Widget {
             }
         })
         .build();
+    *state.cb_res_ptr.borrow_mut() = Some(cb_res.widget_ptr() as *mut ffi::QCheckBox);
+    // Préréglages de résolution : la largeur est imposée ; avec le ratio actif,
+    // la hauteur est recalculée dynamiquement (pompe), sinon le préréglage
+    // remplit aussi la hauteur.
+    let preset_res_row_w = row_container();
+    let mut preset_res_row = HBoxLayout::with_parent(&preset_res_row_w);
+    preset_res_row.set_spacing(6);
+    let preset_res_label = Label::new("Préréglage :").build();
+    let res_preset_combo = ComboBox::new()
+        .items(&[
+            "—",
+            "4K (3840×2160)",
+            "1080p (1920×1080)",
+            "720p (1280×720)",
+            "480p (854×480)",
+        ])
+        .on_current_text_changed({
+            let st = Rc::downgrade(&state);
+            move || {
+                let Some(st) = st.upgrade() else { return };
+                let sel = unsafe {
+                    match *st.res_preset_ptr.borrow() {
+                        Some(p) => ffi::QComboBox_currentText(p),
+                        None => String::new(),
+                    }
+                };
+                let dims: Option<(u32, u32)> = match sel.as_str() {
+                    s if s.starts_with("4K") => Some((3840, 2160)),
+                    s if s.starts_with("1080p") => Some((1920, 1080)),
+                    s if s.starts_with("720p") => Some((1280, 720)),
+                    s if s.starts_with("480p") => Some((854, 480)),
+                    _ => None,
+                };
+                let Some((w, h)) = dims else { return };
+                unsafe {
+                    if let Some(p) = *st.res_w_ptr.borrow() {
+                        let_cxx_string!(c = w.to_string());
+                        ffi::QLineEdit_setText(p, &c);
+                    }
+                }
+                *st.last_width.borrow_mut() = w.to_string();
+                if *st.use_ratio.borrow() {
+                    // La hauteur suit la largeur (ratio source).
+                    update_height_from_width(&st);
+                } else if let Some(p) = *st.res_h_ptr.borrow() {
+                    unsafe {
+                        let_cxx_string!(c = h.to_string());
+                        ffi::QLineEdit_setText(p, &c);
+                    }
+                }
+                // Un préréglage implique de forcer la résolution.
+                if let Some(p) = *st.cb_res_ptr.borrow() {
+                    unsafe {
+                        ffi::QCheckBox_setChecked(p, true);
+                    }
+                }
+                st.set_status_owned(format!("Préréglage {}×{} appliqué.", w, h));
+            }
+        })
+        .build();
+    *state.res_preset_ptr.borrow_mut() = Some(res_preset_combo.widget_ptr() as *mut ffi::QComboBox);
+    preset_res_row.add(preset_res_label);
+    preset_res_row.add(res_preset_combo);
+    preset_res_row.add_spacer(Spacer::horizontal_expanding());
     let res_row_w = row_container();
     let mut res_row = HBoxLayout::with_parent(&res_row_w);
     res_row.set_spacing(6);
@@ -667,21 +795,34 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     res_row.add(res_h_edit);
     res_row.add_spacer(Spacer::horizontal_expanding());
     gr.add(cb_res);
+    gr.add(preset_res_row_w);
     gr.add(res_row_w);
     // Conserver le ratio : seule la largeur est imposée, la hauteur suit le
-    // ratio source (arrondie au pair). Coché par défaut.
+    // ratio source (arrondie au pair, mise à jour dynamiquement). Coché par
+    // défaut ; le champ hauteur est alors verrouillé.
     let cb_ratio = CheckBox::new("Conserver le ratio d'origine (hauteur déduite)")
         .checked(true)
         .on_toggled({
             let st = Rc::downgrade(&state);
             move |checked| {
-                if let Some(st) = st.upgrade() {
-                    *st.use_ratio.borrow_mut() = checked;
+                let Some(st) = st.upgrade() else { return };
+                *st.use_ratio.borrow_mut() = checked;
+                if let Some(p) = *st.res_h_ptr.borrow() {
+                    unsafe {
+                        ffi::QLineEdit_setReadOnly(p, checked);
+                    }
+                }
+                if checked {
+                    update_height_from_width(&st);
                 }
             }
         })
         .build();
     gr.add(cb_ratio);
+    // Ratio cochée par défaut → hauteur verrouillée dès le départ.
+    unsafe {
+        ffi::QLineEdit_setReadOnly(res_h_ptr, true);
+    }
 
     // -- Groupe FPS --
     let grp_fps = GroupBox::new("Images/seconde (FPS)").build();
@@ -739,6 +880,37 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     audio_row.add(preset_combo);
     audio_row.add_spacer(Spacer::horizontal_expanding());
     ga.add(audio_row_w);
+    // Rangée moteur d'encodage (GPU).
+    let gpu_row_w = row_container();
+    let mut gpu_row = HBoxLayout::with_parent(&gpu_row_w);
+    gpu_row.set_spacing(6);
+    let gpu_label = Label::new("Moteur d'encodage :").build();
+    let gpu_combo = ComboBox::new()
+        .items(&[
+            "CPU (libx264)",
+            "VAAPI (AMD/Intel)",
+            "NVENC (NVIDIA)",
+            "QSV (Intel)",
+        ])
+        .on_current_text_changed({
+            let st = Rc::downgrade(&state);
+            move || {
+                let Some(st) = st.upgrade() else { return };
+                let sel = unsafe {
+                    match *st.gpu_ptr.borrow() {
+                        Some(p) => ffi::QComboBox_currentText(p),
+                        None => "CPU (libx264)".to_string(),
+                    }
+                };
+                *st.gpu.borrow_mut() = sel;
+            }
+        })
+        .build();
+    *state.gpu_ptr.borrow_mut() = Some(gpu_combo.widget_ptr() as *mut ffi::QComboBox);
+    gpu_row.add(gpu_label);
+    gpu_row.add(gpu_combo);
+    gpu_row.add_spacer(Spacer::horizontal_expanding());
+    ga.add(gpu_row_w);
 
     // -- Boutons d'action --
     let action_row_w = row_container();
@@ -786,6 +958,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     keep_ratio: *st.use_ratio.borrow(),
                     audio_kbps: audio_s.trim().parse().unwrap_or(128),
                     preset: preset_s,
+                    gpu: st.gpu.borrow().clone(),
                 };
                 let _ = st.cmd_tx.send(WorkerCmd::Encode(p));
                 st.set_progress(0.0);
@@ -1092,6 +1265,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     fps: fps_s.trim().parse().ok(),
                     keep_ratio: *st.use_ratio.borrow(),
                     audio_kbps: audio_s.trim().parse().unwrap_or(128),
+                    gpu: st.gpu.borrow().clone(),
                 };
                 let _ = st.cmd_tx.send(WorkerCmd::Cut(p));
                 st.set_progress(0.0);
@@ -1143,9 +1317,11 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     std::mem::forget(file_row);
     std::mem::forget(out_row);
     std::mem::forget(target_row);
+    std::mem::forget(preset_res_row);
     std::mem::forget(res_row);
     std::mem::forget(fps_row);
     std::mem::forget(audio_row);
+    std::mem::forget(gpu_row);
     std::mem::forget(action_row);
     std::mem::forget(ctrl_row);
     std::mem::forget(vol_row);
@@ -1209,6 +1385,10 @@ fn pump(state: &Rc<AppState>) {
         match state.rx.try_recv() {
             Ok(WorkerMsg::Probed(probe)) => {
                 *state.probe.borrow_mut() = Some(probe.clone());
+                // Mémorise les dimensions source : la hauteur dynamique
+                // (ratio conservé) se recalcule depuis la largeur.
+                *state.src_dims.borrow_mut() = Some((probe.width, probe.height));
+                *state.last_width.borrow_mut() = probe.width.to_string();
                 let w = probe.width.to_string();
                 let h = probe.height.to_string();
                 let fps = probe.fps.round() as u32;
@@ -1254,6 +1434,16 @@ fn pump(state: &Rc<AppState>) {
                 state.set_status_owned(format!("Erreur : {}", e));
             }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        }
+    }
+
+    // Hauteur dynamique : quand « Conserver le ratio » est actif, la hauteur
+    // suit la largeur saisie (qtrs n'expose pas de signal textChanged sur
+    // QLineEdit → polling de la pompe, 200 ms).
+    if *state.use_ratio.borrow() {
+        let w_s = unsafe { read_line(*state.res_w_ptr.borrow()) };
+        if w_s != *state.last_width.borrow() {
+            update_height_from_width(state);
         }
     }
 }

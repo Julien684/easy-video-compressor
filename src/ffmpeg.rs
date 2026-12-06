@@ -178,6 +178,71 @@ pub struct EncodeOptions {
     pub fps: Option<u32>,
     pub audio_kbps: u32,
     pub preset: String,
+    /// Backend d'encodage vidéo (CPU libx264 ou accélération GPU).
+    pub gpu: GpuBackend,
+}
+
+/// Backend d'encodage vidéo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuBackend {
+    /// Encodage logiciel libx264 (défaut).
+    Cpu,
+    /// VAAPI (AMD/Intel) : décodage ET encodage GPU, filtre `scale_vaapi`.
+    Vaapi,
+    /// NVENC (NVIDIA) : encodage GPU, décodage/logiciel pour le reste.
+    Nvenc,
+    /// QSV (Intel Quick Sync) : encodage GPU.
+    Qsv,
+}
+
+impl GpuBackend {
+    /// Mappe l'étiquette affichée dans l'UI vers un backend.
+    pub fn from_label(label: &str) -> Self {
+        if label.starts_with("VAAPI") {
+            GpuBackend::Vaapi
+        } else if label.starts_with("NVENC") {
+            GpuBackend::Nvenc
+        } else if label.starts_with("QSV") {
+            GpuBackend::Qsv
+        } else {
+            GpuBackend::Cpu
+        }
+    }
+
+    /// Arguments `-c:v` (et options de rate control associées).
+    pub fn encoder_args(&self, bitrate_bps: u64) -> Vec<String> {
+        let mut v = match self {
+            GpuBackend::Cpu => vec!["-c:v".to_string(), "libx264".to_string()],
+            GpuBackend::Vaapi => vec!["-c:v".to_string(), "h264_vaapi".to_string()],
+            GpuBackend::Nvenc => vec![
+                "-c:v".to_string(),
+                "h264_nvenc".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+            ],
+            GpuBackend::Qsv => vec!["-c:v".to_string(), "h264_qsv".to_string()],
+        };
+        if bitrate_bps > 0 {
+            v.push("-b:v".to_string());
+            v.push(format!("{}k", bitrate_bps / 1000));
+            match self {
+                // h264_vaapi : le contrôle de débit par défaut est CQP (ignore
+                // -b:v) → imposer VBR pour respecter une taille cible.
+                GpuBackend::Vaapi => {
+                    v.push("-rc_mode".to_string());
+                    v.push("VBR".to_string());
+                }
+                GpuBackend::Cpu | GpuBackend::Nvenc => {
+                    v.push("-maxrate".to_string());
+                    v.push(format!("{}k", (bitrate_bps * 3 / 2) / 1000));
+                    v.push("-bufsize".to_string());
+                    v.push(format!("{}k", (bitrate_bps * 2) / 1000));
+                }
+                GpuBackend::Qsv => {}
+            }
+        }
+        v
+    }
 }
 
 /// Filtre `scale` pour une résolution cible.
@@ -194,16 +259,32 @@ pub fn scale_filter(w: u32, h: Option<u32>, keep_ratio: bool) -> String {
     }
 }
 
+/// Filtre de mise à l'échelle selon le backend : `scale_vaapi` exige des
+/// dimensions explicites (pas de `-2`), les autres acceptent `scale_filter`.
+pub fn scale_filter_for(w: u32, h: Option<u32>, keep_ratio: bool, gpu: GpuBackend) -> Option<String> {
+    match gpu {
+        GpuBackend::Vaapi => h.map(|h| format!("scale_vaapi={w}:{h}")),
+        _ => Some(scale_filter(w, h, keep_ratio)),
+    }
+}
+
 /// Construit la commande ffmpeg avec un débit vidéo cible explicite.
 /// `video_bitrate_bps = 0` → débit libre (qualité constante, CRF par défaut).
 pub fn build_encode_cmd_with_bitrate(opts: &EncodeOptions, video_bitrate_bps: u64) -> Command {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-stats", "-i"]);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-stats"]);
+    // VAAPI : décodage ET sortie décodeur sur le GPU (zéro copie hôte).
+    if opts.gpu == GpuBackend::Vaapi {
+        cmd.args(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]);
+    }
+    cmd.args(["-i"]);
     cmd.arg(&opts.input);
 
     let mut filters: Vec<String> = Vec::new();
     if let Some((w, h)) = opts.resolution {
-        filters.push(scale_filter(w, Some(h), opts.keep_ratio));
+        if let Some(f) = scale_filter_for(w, Some(h), opts.keep_ratio, opts.gpu) {
+            filters.push(f);
+        }
     }
     if let Some(fps) = opts.fps {
         filters.push(format!("fps={}", fps));
@@ -212,11 +293,9 @@ pub fn build_encode_cmd_with_bitrate(opts: &EncodeOptions, video_bitrate_bps: u6
         cmd.args(["-vf", &filters.join(",")]);
     }
 
-    cmd.args(["-c:v", "libx264", "-preset", &opts.preset]);
-    if video_bitrate_bps > 0 {
-        cmd.args(["-b:v", &format!("{}k", video_bitrate_bps / 1000)]);
-        cmd.args(["-maxrate", &format!("{}k", (video_bitrate_bps * 3 / 2) / 1000)]);
-        cmd.args(["-bufsize", &format!("{}k", (video_bitrate_bps * 2) / 1000)]);
+    cmd.args(opts.gpu.encoder_args(video_bitrate_bps));
+    if opts.gpu == GpuBackend::Cpu {
+        cmd.args(["-preset", &opts.preset]);
     }
 
     cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", opts.audio_kbps)]);
@@ -273,6 +352,7 @@ pub fn build_cut_filter(
     resolution: Option<(u32, u32)>,
     keep_ratio: bool,
     fps: Option<u32>,
+    gpu: GpuBackend,
 ) -> CutFilter {
     let n = segments.len();
     let mut parts: Vec<String> = Vec::new();
@@ -309,7 +389,9 @@ pub fn build_cut_filter(
     // Chaîne vidéo finale (mise à l'échelle + FPS) si demandée.
     let mut vfilters: Vec<String> = Vec::new();
     if let Some((w, h)) = resolution {
-        vfilters.push(scale_filter(w, Some(h), keep_ratio));
+        if let Some(f) = scale_filter_for(w, Some(h), keep_ratio, gpu) {
+            vfilters.push(f);
+        }
     }
     if let Some(f) = fps {
         vfilters.push(format!("fps={f}"));
@@ -419,7 +501,7 @@ mod tests {
     #[test]
     fn test_build_cut_filter_single_with_audio() {
         let segs = vec![Segment { start: 2.0, end: 5.0 }];
-        let f = build_cut_filter(&segs, true, None, true, None);
+        let f = build_cut_filter(&segs, true, None, true, None, GpuBackend::Cpu);
         assert!(f.filter_complex.contains("[0:v]trim=start=2.000:end=5.000,setpts=PTS-STARTPTS[v0]"));
         assert!(f.filter_complex.contains("[0:a]atrim=start=2.000:end=5.000,asetpts=PTS-STARTPTS[a0]"));
         assert!(f.filter_complex.contains("concat=n=1:v=1:a=1[vc][ac]"));
@@ -433,7 +515,7 @@ mod tests {
             Segment { start: 0.0, end: 3.0 },
             Segment { start: 6.0, end: 9.0 },
         ];
-        let f = build_cut_filter(&segs, false, None, true, None);
+        let f = build_cut_filter(&segs, false, None, true, None, GpuBackend::Cpu);
         assert!(f.filter_complex.contains("[v0][v1]concat=n=2:v=1:a=0[vc]"));
         assert!(!f.filter_complex.contains("atrim"));
         assert_eq!(f.video_label, "[vc]");
@@ -444,13 +526,108 @@ mod tests {
     fn test_build_cut_filter_with_scale_and_fps() {
         let segs = vec![Segment { start: 1.0, end: 4.0 }];
         // Ratio conservé : seule la largeur est imposée.
-        let f = build_cut_filter(&segs, true, Some((640, 360)), true, Some(24));
+        let f = build_cut_filter(&segs, true, Some((640, 360)), true, Some(24), GpuBackend::Cpu);
         assert!(f.filter_complex.contains("[vc]scale=640:-2,fps=24[vout]"));
         assert_eq!(f.video_label, "[vout]");
         assert_eq!(f.audio_label, Some("[ac]".to_string()));
         // Sans ratio : boîte exacte.
-        let f = build_cut_filter(&segs, true, Some((640, 360)), false, None);
+        let f = build_cut_filter(&segs, true, Some((640, 360)), false, None, GpuBackend::Cpu);
         assert!(f.filter_complex.contains("[vc]scale=640:360[vout]"));
+    }
+
+    #[test]
+    fn test_build_cut_filter_vaapi_scale() {
+        let segs = vec![Segment { start: 1.0, end: 4.0 }];
+        // VAAPI : scale_vaapi avec dimensions explicites (pas de -2).
+        let f = build_cut_filter(&segs, true, Some((1280, 720)), true, None, GpuBackend::Vaapi);
+        assert!(f.filter_complex.contains("[vc]scale_vaapi=1280:720[vout]"));
+        // VAAPI sans hauteur explicite : pas de mise à l'échelle possible.
+        let f = build_cut_filter(&segs, true, None, true, None, GpuBackend::Vaapi);
+        assert_eq!(f.video_label, "[vc]");
+    }
+
+    #[test]
+    fn test_gpu_backend_from_label() {
+        assert_eq!(GpuBackend::from_label("CPU (libx264)"), GpuBackend::Cpu);
+        assert_eq!(GpuBackend::from_label("VAAPI (AMD/Intel)"), GpuBackend::Vaapi);
+        assert_eq!(GpuBackend::from_label("NVENC (NVIDIA)"), GpuBackend::Nvenc);
+        assert_eq!(GpuBackend::from_label("QSV (Intel)"), GpuBackend::Qsv);
+        assert_eq!(GpuBackend::from_label(""), GpuBackend::Cpu);
+    }
+
+    #[test]
+    fn test_encode_cmd_cpu_unchanged() {
+        let opts = EncodeOptions {
+            input: "in.mp4".into(),
+            output: "out.mp4".into(),
+            resolution: Some((1280, 720)),
+            keep_ratio: true,
+            fps: Some(30),
+            audio_kbps: 128,
+            preset: "medium".into(),
+            gpu: GpuBackend::Cpu,
+        };
+        let cmd = build_encode_cmd_with_bitrate(&opts, 1_500_000);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!args.contains(&"h264_vaapi".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(args.windows(2).any(|w| w == ["-vf", "scale=1280:-2,fps=30"]));
+        assert!(args.windows(2).any(|w| w == ["-b:v", "1500k"]));
+        assert!(args.windows(2).any(|w| w == ["-maxrate", "2250k"]));
+    }
+
+    #[test]
+    fn test_encode_cmd_vaapi() {
+        let opts = EncodeOptions {
+            input: "in.mp4".into(),
+            output: "out.mp4".into(),
+            resolution: Some((1920, 1080)),
+            keep_ratio: false,
+            fps: None,
+            audio_kbps: 128,
+            preset: "medium".into(),
+            gpu: GpuBackend::Vaapi,
+        };
+        let cmd = build_encode_cmd_with_bitrate(&opts, 2_000_000);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        // Décodage + sortie décodeur sur le GPU.
+        assert!(args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+        assert!(args.windows(2).any(|w| w == ["-hwaccel_output_format", "vaapi"]));
+        // Échelle sur surfaces GPU, encodeur h264_vaapi, VBR imposé.
+        assert!(args.windows(2).any(|w| w == ["-vf", "scale_vaapi=1920:1080"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        assert!(args.windows(2).any(|w| w == ["-rc_mode", "VBR"]));
+        assert!(args.windows(2).any(|w| w == ["-b:v", "2000k"]));
+        // Pas de -preset (option libx264).
+        assert!(!args.contains(&"-preset".to_string()));
+    }
+
+    #[test]
+    fn test_encode_cmd_nvenc_qsv() {
+        for (gpu, enc) in [
+            (GpuBackend::Nvenc, "h264_nvenc"),
+            (GpuBackend::Qsv, "h264_qsv"),
+        ] {
+            let opts = EncodeOptions {
+                input: "in.mp4".into(),
+                output: "out.mp4".into(),
+                resolution: None,
+                keep_ratio: true,
+                fps: Some(25),
+                audio_kbps: 128,
+                preset: "medium".into(),
+                gpu,
+            };
+            let cmd = build_encode_cmd_with_bitrate(&opts, 0);
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.windows(2).any(|w| w == ["-c:v", enc]), "{enc}");
+            // Débit libre : pas de -b:v.
+            assert!(!args.contains(&"-b:v".to_string()));
+            // Décodage logiciel : pas de -hwaccel.
+            assert!(!args.contains(&"-hwaccel".to_string()));
+            // Filtre fps conservé (décodage CPU).
+            assert!(args.windows(2).any(|w| w == ["-vf", "fps=25"]));
+        }
     }
 
     #[test]
