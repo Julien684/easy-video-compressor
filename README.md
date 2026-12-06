@@ -6,33 +6,40 @@ Deux fonctions, deux onglets :
 
 - **Compresser** — visez une **taille de fichier cible** (en Mo) : le débit vidéo est
   calculé automatiquement à partir de la durée. Vous pouvez aussi **forcer la
-  résolution** (largeur) et **forcer les FPS**. Préréglage de qualité
-  (ultrafast → veryslow) et débit audio réglables.
-- **Couper** — sélectionnez des **passages à conserver** (début/fin), naviguez dans
-  un **aperçu image par image** de la vidéo, puis découpez : le fichier de sortie
-  ne contient que les passages retenus, ré-encodés proprement (filtre `trim` +
-  `concat`, précis à la seconde près).
+  résolution** (largeur), **forcer les FPS**, et choisir de **conserver le ratio
+  d'origine** (la hauteur est alors déduite et arrondie au pair, requis par h264).
+  Préréglage de qualité (ultrafast → veryslow) et débit audio réglables.
+- **Couper** — **lecteur vidéo embarqué** (lecture/pause/stop, slider de position,
+  timecode, volume) avec des boutons **⏱ Début / ⏱ Fin** pour borner une scène
+  depuis la position du lecteur. Ajoutez les passages à conserver, puis découpez :
+  le fichier de sortie ne contient que les passages retenus, ré-encodés proprement
+  (filtre `trim` + `concat`, précis à la seconde près).
+
+Le **dossier de sortie** est configurable (bouton « Parcourir… ») ; à défaut, la
+sortie est écrite dans le dossier du fichier d'origine, nommée
+`<nom>-compresser.mp4` / `<nom>-decoupe.mp4`.
 
 Le traitement média s'appuie sur `ffmpeg` / `ffprobe` (détection automatique,
-aucune configuration). L'interface est 100 % Qt6 (crate `qtrs`).
+aucune configuration). L'interface est 100 % Qt6 (crate `qtrs`), avec un
+micro-bridge cxx pour le lecteur vidéo (qtrs n'expose pas Qt Multimedia).
 
 ## Prérequis
 
 - `ffmpeg` et `ffprobe` (paquet `ffmpeg` sur Solus/Debian/Arch)
-- Bibliothèques Qt6 (paquet `qt6-base-gui` sur Solus)
+- Bibliothèques Qt6 : `qt6-base-gui` et `qt6-multimedia` (lecteur vidéo)
 
 ## Installation (Solus)
 
-Paquet `.eopkg` (release `v0.1.0`) :
+Paquet `.eopkg` (release `v0.2.0`) :
 
 ```bash
-sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.1.0/easy-video-compressor-0.1.0-1-1-x86_64.eopkg
+sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.2.0/easy-video-compressor-0.2.0-1-1-x86_64.eopkg
 ```
 
-Ou le binaire nu (sans installation, dépend de Qt6 + ffmpeg présents) :
+Ou le binaire nu (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
-curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.1.0/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.2.0/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
@@ -60,33 +67,40 @@ Simple video re-encoder — a Rust / Qt6 clone of [tinyvid](https://github.com/p
 Two features, two tabs:
 
 - **Compress** — target a **file size** (in MB): the video bitrate is computed
-  automatically from the duration. You can also **force the resolution** (width)
-  and **force the FPS**. Quality preset (ultrafast → veryslow) and audio bitrate
-  are adjustable.
-- **Cut** — select **segments to keep** (start/end), browse an **image-by-image
-  preview** of the video, then cut: the output contains only the kept segments,
-  cleanly re-encoded (`trim` + `concat` filter, frame-accurate).
+  automatically from the duration. You can also **force the resolution** (width),
+  **force the FPS**, and choose to **keep the original aspect ratio** (the height
+  is then derived and rounded to even, as required by h264). Quality preset
+  (ultrafast → veryslow) and audio bitrate are adjustable.
+- **Cut** — **embedded video player** (play/pause/stop, seek slider, timecode,
+  volume) with **⏱ Start / ⏱ End** mark buttons to bound a scene from the player
+  position. Add the segments to keep, then cut: the output contains only the kept
+  segments, cleanly re-encoded (`trim` + `concat` filter, frame-accurate).
+
+The **output folder** is configurable (« Browse… » button); by default the output
+is written next to the source file, named `<name>-compresser.mp4` /
+`<name>-decoupe.mp4`.
 
 Media processing relies on `ffmpeg` / `ffprobe` (auto-detected, no configuration).
-The UI is 100% Qt6 (the `qtrs` crate).
+The UI is 100% Qt6 (the `qtrs` crate), with a tiny cxx bridge for the video player
+(qtrs does not expose Qt Multimedia).
 
 ## Requirements
 
 - `ffmpeg` and `ffprobe` (`ffmpeg` package on Solus/Debian/Arch)
-- Qt6 libraries (`qt6-base-gui` package on Solus)
+- Qt6 libraries: `qt6-base-gui` and `qt6-multimedia` (video player)
 
 ## Installation (Solus)
 
-`.eopkg` package (release `v0.1.0`):
+`.eopkg` package (release `v0.2.0`):
 
 ```bash
-sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.1.0/easy-video-compressor-0.1.0-1-1-x86_64.eopkg
+sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.2.0/easy-video-compressor-0.2.0-1-1-x86_64.eopkg
 ```
 
-Or the bare binary (no install, needs Qt6 + ffmpeg present):
+Or the bare binary (no install, needs Qt6 + Multimedia + ffmpeg present):
 
 ```bash
-curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.1.0/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.2.0/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```

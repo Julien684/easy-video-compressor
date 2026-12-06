@@ -13,6 +13,8 @@ fn main() {
             builder.include(&format!("{}/QtWidgets", base));
             builder.include(&format!("{}/QtGui", base));
             builder.include(&format!("{}/QtCore", base));
+            builder.include(&format!("{}/QtMultimedia", base));
+            builder.include(&format!("{}/QtMultimediaWidgets", base));
             found = true;
             break;
         }
@@ -31,4 +33,6 @@ fn main() {
     println!("cargo:rustc-link-lib=Qt6Widgets");
     println!("cargo:rustc-link-lib=Qt6Gui");
     println!("cargo:rustc-link-lib=Qt6Core");
+    println!("cargo:rustc-link-lib=Qt6Multimedia");
+    println!("cargo:rustc-link-lib=Qt6MultimediaWidgets");
 }

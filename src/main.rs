@@ -3,13 +3,13 @@
 //! Deux fonctions :
 //!  - Ré-encoder une vidéo vers une TAILLE CIBLE (débit ajusté automatiquement),
 //!    avec choix de la RÉSOLUTION et des FPS.
-//!  - Couper des scènes via un aperçu image par image (ffmpeg) et une
-//!    sélection de passages à conserver.
+//!  - Couper des scènes via un lecteur vidéo embarqué (Qt Multimedia,
+//!    micro-bridge cxx) et une sélection de passages à conserver.
 //!
 //! Interface 100 % qtrs (Qt6 Widgets). Le travail lourd (ffmpeg) tourne dans
 //! un thread séparé ; l'UI est mise à jour par une pompe QTimer (200 ms).
-//! L'aperçu image utilise un micro-bridge cxx (`qtbridge`) car qtrs 0.5.9
-//! n'expose ni QLabel::setPixmap ni Qt Multimedia.
+//! Le lecteur utilise un micro-bridge cxx (`qtbridge`) car qtrs 0.5.9
+//! n'expose pas Qt Multimedia.
 
 mod ffmpeg;
 mod qtbridge;
@@ -17,7 +17,11 @@ mod qtbridge;
 use qtrs::prelude::*;
 use qtrs::ffi;
 use cxx::let_cxx_string;
-use qtbridge::qtbridge::label_show_image;
+use qtbridge::qtbridge::{
+    embed_video_widget, player_create, player_duration, player_is_playing, player_open,
+    player_pause, player_play, player_position, player_seek, player_set_volume, player_stop,
+    video_widget_create,
+};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -38,9 +42,8 @@ enum WorkerMsg {
     Progress(f64, String),
     /// Tâche terminée : (succès, message).
     Done(bool, String),
-    /// Aperçu prêt : chemin de l'image.
-    Preview(String),
-    /// Erreur (texte).
+    /// Erreur (texte). Réservé : le worker signale les échecs via `Done`.
+    #[allow(dead_code)]
     Error(String),
 }
 
@@ -57,6 +60,7 @@ struct EncodeParams {
     res_w: Option<u32>,
     res_h: Option<u32>,
     fps: Option<u32>,
+    keep_ratio: bool,
     audio_kbps: u32,
     preset: String,
 }
@@ -70,7 +74,9 @@ struct CutParams {
     use_res: bool,
     use_fps: bool,
     res_w: Option<u32>,
+    res_h: Option<u32>,
     fps: Option<u32>,
+    keep_ratio: bool,
     audio_kbps: u32,
 }
 
@@ -81,8 +87,6 @@ enum WorkerCmd {
     Encode(EncodeParams),
     Cut(CutParams),
     Cancel,
-    /// (fichier, dossier d'aperçu, seconde)
-    Preview(String, String, usize),
 }
 
 // ============================================================
@@ -92,16 +96,27 @@ enum WorkerCmd {
 struct AppState {
     // --- Fichier ---
     input_path: RefCell<String>,
-    output_path: RefCell<String>,
+    /// Dossier de sortie choisi par l'UI (vide = dossier du fichier source).
+    out_dir: RefCell<String>,
     probe: RefCell<Option<Probe>>,
-    cut_probe: RefCell<Option<Probe>>,
     // --- Options (cases à cocher) ---
     use_target: RefCell<bool>,
     use_res: RefCell<bool>,
     use_fps: RefCell<bool>,
+    use_ratio: RefCell<bool>,
     // --- Onglet Couper ---
     cut_segments: RefCell<Vec<Segment>>,
-    cut_preview_idx: RefCell<usize>,
+    // --- Lecteur embarqué (thread UI uniquement) ---
+    /// Poignée opaque du QMediaPlayer (0 = pas de lecteur).
+    player: RefCell<usize>,
+    /// Durée du média chargé (ms), mise à jour par la pompe.
+    player_dur_ms: RefCell<i64>,
+    /// Garde anti-boucle : vrai pendant la mise à jour programmatique du
+    /// slider de position (setValue émet valueChanged).
+    slider_sync: RefCell<bool>,
+    /// Dernier état « en lecture » connu (pour ne retenter le texte du
+    /// bouton que quand le state change).
+    last_playing: RefCell<bool>,
     // --- Partagé avec le worker (Send) ---
     busy: Arc<Mutex<bool>>,
     cancel: Arc<Mutex<bool>>,
@@ -115,6 +130,7 @@ struct AppState {
     status_ptr: RefCell<Option<*mut ffi::QLabel>>,
     progress_ptr: RefCell<Option<*mut ffi::QProgressBar>>,
     input_edit_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
+    out_dir_edit_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     target_edit_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     res_w_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     res_h_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
@@ -123,24 +139,26 @@ struct AppState {
     preset_ptr: RefCell<Option<*mut ffi::QComboBox>>,
     start_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     end_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
-    preview_label_ptr: RefCell<Option<*mut ffi::QLabel>>,
-    preview_time_ptr: RefCell<Option<*mut ffi::QLabel>>,
-    // --- Aperçu ---
-    preview_dir: RefCell<Option<String>>,
+    seek_slider_ptr: RefCell<Option<*mut ffi::QSlider>>,
+    time_label_ptr: RefCell<Option<*mut ffi::QLabel>>,
+    play_btn_ptr: RefCell<Option<*mut ffi::QPushButton>>,
 }
 
 impl AppState {
     fn new(tx: Sender<WorkerMsg>, rx: Receiver<WorkerMsg>, cmd_tx: Sender<WorkerCmd>) -> Rc<AppState> {
         Rc::new(AppState {
             input_path: RefCell::new(String::new()),
-            output_path: RefCell::new(String::new()),
+            out_dir: RefCell::new(String::new()),
             probe: RefCell::new(None),
-            cut_probe: RefCell::new(None),
             use_target: RefCell::new(false),
             use_res: RefCell::new(false),
             use_fps: RefCell::new(false),
+            use_ratio: RefCell::new(true),
             cut_segments: RefCell::new(Vec::new()),
-            cut_preview_idx: RefCell::new(0),
+            player: RefCell::new(0),
+            player_dur_ms: RefCell::new(0),
+            slider_sync: RefCell::new(false),
+            last_playing: RefCell::new(false),
             busy: Arc::new(Mutex::new(false)),
             cancel: Arc::new(Mutex::new(false)),
             tx,
@@ -150,6 +168,7 @@ impl AppState {
             status_ptr: RefCell::new(None),
             progress_ptr: RefCell::new(None),
             input_edit_ptr: RefCell::new(None),
+            out_dir_edit_ptr: RefCell::new(None),
             target_edit_ptr: RefCell::new(None),
             res_w_ptr: RefCell::new(None),
             res_h_ptr: RefCell::new(None),
@@ -158,9 +177,9 @@ impl AppState {
             preset_ptr: RefCell::new(None),
             start_ptr: RefCell::new(None),
             end_ptr: RefCell::new(None),
-            preview_label_ptr: RefCell::new(None),
-            preview_time_ptr: RefCell::new(None),
-            preview_dir: RefCell::new(None),
+            seek_slider_ptr: RefCell::new(None),
+            time_label_ptr: RefCell::new(None),
+            play_btn_ptr: RefCell::new(None),
         })
     }
 
@@ -239,12 +258,19 @@ fn parse_time(s: &str) -> Option<f64> {
     }
 }
 
-fn default_output(input: &str, suffix: &str, ext: &str) -> String {
+/// Chemin du fichier de sortie.
+///
+/// `out_dir` vide (défaut) → dossier du fichier d'origine ; sinon le dossier
+/// choisi. Le nom est `<stem>-<suffixe>.<ext>` (ex. `video-compresser.mp4`).
+fn output_path_for(input: &str, out_dir: &str, suffix: &str, ext: &str) -> String {
     let p = std::path::Path::new(input);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-    let parent = p.parent().unwrap_or(std::path::Path::new("."));
-    parent
-        .join(format!("{}-{}.{}", stem, suffix, ext))
+    let dir = if out_dir.trim().is_empty() {
+        p.parent().unwrap_or(std::path::Path::new(".")).to_path_buf()
+    } else {
+        std::path::PathBuf::from(out_dir.trim())
+    };
+    dir.join(format!("{}-{}.{}", stem, suffix, ext))
         .to_string_lossy()
         .to_string()
 }
@@ -299,6 +325,7 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
             input: p.input.clone(),
             output: p.output.clone(),
             resolution: if p.use_res { p.res_w.zip(p.res_h) } else { None },
+            keep_ratio: p.keep_ratio,
             fps: if p.use_fps { p.fps } else { None },
             audio_kbps: p.audio_kbps,
             preset: p.preset.clone(),
@@ -391,9 +418,9 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
             }
         };
 
-        let resolution = if p.use_res { p.res_w } else { None };
+        let resolution = if p.use_res { p.res_w.zip(p.res_h) } else { None };
         let fps = if p.use_fps { p.fps } else { None };
-        let cf = ffmpeg::build_cut_filter(&p.segments, has_audio, resolution, fps);
+        let cf = ffmpeg::build_cut_filter(&p.segments, has_audio, resolution, p.keep_ratio, fps);
 
         let total_dur: f64 = p.segments.iter().map(|s| s.duration()).sum();
 
@@ -467,34 +494,6 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
 }
 
 // ============================================================
-// Worker : aperçu image par image (onglet Couper)
-// ============================================================
-
-fn spawn_preview(input: String, dir: String, tx: Sender<WorkerMsg>, idx: usize) {
-    std::thread::spawn(move || {
-        let frame_path = format!("{}/frame_{:05}.jpg", dir, idx);
-        let out = Command::new("ffmpeg")
-            .args([
-                "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", &format!("{:.3}", idx as f64),
-                "-i", &input,
-                "-frames:v", "1",
-                "-q:v", "3",
-                &frame_path,
-            ])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                let _ = tx.send(WorkerMsg::Preview(frame_path));
-            }
-            _ => {
-                let _ = tx.send(WorkerMsg::Error(format!("PREVIEW_FAIL:{}", idx)));
-            }
-        }
-    });
-}
-
-// ============================================================
 // Construction de l'interface
 // ============================================================
 //
@@ -545,7 +544,19 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     }
                 }
                 *st.input_path.borrow_mut() = p.clone();
-                *st.output_path.borrow_mut() = default_output(&p, "compresse", "mp4");
+                // Dossier de sortie par défaut : celui du fichier d'origine.
+                let parent = std::path::Path::new(&p)
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_string_lossy()
+                    .to_string();
+                if let Some(ptr) = *st.out_dir_edit_ptr.borrow() {
+                    unsafe {
+                        let_cxx_string!(c = parent.clone());
+                        ffi::QLineEdit_setText(ptr, &c);
+                    }
+                }
+                *st.out_dir.borrow_mut() = parent;
                 let _ = st.cmd_tx.send(WorkerCmd::OpenFile(p));
                 st.set_status("Analyse…");
             }
@@ -557,6 +568,38 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     file_row.add(btn_open);
     file_row.add_spacer(Spacer::horizontal_expanding());
     root.add(file_row_w);
+
+    // --- Rangée dossier de sortie ---
+    let out_row_w = row_container();
+    let mut out_row = HBoxLayout::with_parent(&out_row_w);
+    out_row.set_spacing(6);
+    let out_label = Label::new("Dossier sortie :").build();
+    let out_edit = LineEdit::new("").build();
+    let out_edit_ptr = out_edit.widget_ptr() as *mut ffi::QLineEdit;
+    *state.out_dir_edit_ptr.borrow_mut() = Some(out_edit_ptr);
+    let btn_out = PushButton::new("Parcourir…")
+        .on_clicked({
+            let st = Rc::downgrade(&state);
+            move || {
+                let Some(st) = st.upgrade() else { return };
+                let start = st.out_dir.borrow().clone();
+                let Some(dir) = FileDialog::select_directory(None, "Choisir le dossier de sortie", &start) else { return };
+                if let Some(ptr) = *st.out_dir_edit_ptr.borrow() {
+                    unsafe {
+                        let_cxx_string!(c = dir.clone());
+                        ffi::QLineEdit_setText(ptr, &c);
+                    }
+                }
+                *st.out_dir.borrow_mut() = dir;
+                st.set_status("Dossier de sortie mis à jour.");
+            }
+        })
+        .build();
+    out_row.add(out_label);
+    out_row.add(out_edit);
+    out_row.add(btn_out);
+    out_row.add_spacer(Spacer::horizontal_expanding());
+    root.add(out_row_w);
 
     // --- Onglets ---
     let mut tabs = TabWidget::new().build();
@@ -625,6 +668,20 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     res_row.add_spacer(Spacer::horizontal_expanding());
     gr.add(cb_res);
     gr.add(res_row_w);
+    // Conserver le ratio : seule la largeur est imposée, la hauteur suit le
+    // ratio source (arrondie au pair). Coché par défaut.
+    let cb_ratio = CheckBox::new("Conserver le ratio d'origine (hauteur déduite)")
+        .checked(true)
+        .on_toggled({
+            let st = Rc::downgrade(&state);
+            move |checked| {
+                if let Some(st) = st.upgrade() {
+                    *st.use_ratio.borrow_mut() = checked;
+                }
+            }
+        })
+        .build();
+    gr.add(cb_ratio);
 
     // -- Groupe FPS --
     let grp_fps = GroupBox::new("Images/seconde (FPS)").build();
@@ -701,7 +758,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     return;
                 }
                 // Lit les champs via FFI (règle 29).
-                let (target_s, res_w_s, res_h_s, fps_s, audio_s, preset_s) = unsafe {
+                let (target_s, res_w_s, res_h_s, fps_s, audio_s, preset_s, out_dir_s) = unsafe {
                     (
                         read_line(*st.target_edit_ptr.borrow()),
                         read_line(*st.res_w_ptr.borrow()),
@@ -712,11 +769,13 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                             Some(p) => ffi::QComboBox_currentText(p),
                             None => "medium".to_string(),
                         },
+                        read_line(*st.out_dir_edit_ptr.borrow()),
                     )
                 };
+                let input = st.input_path.borrow().clone();
                 let p = EncodeParams {
-                    input: st.input_path.borrow().clone(),
-                    output: st.output_path.borrow().clone(),
+                    output: output_path_for(&input, &out_dir_s, "compresser", "mp4"),
+                    input,
                     target_mb: target_s.trim().parse().ok(),
                     use_target: *st.use_target.borrow(),
                     use_res: *st.use_res.borrow(),
@@ -724,6 +783,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     res_w: res_w_s.trim().parse().ok(),
                     res_h: res_h_s.trim().parse().ok(),
                     fps: fps_s.trim().parse().ok(),
+                    keep_ratio: *st.use_ratio.borrow(),
                     audio_kbps: audio_s.trim().parse().unwrap_or(128),
                     preset: preset_s,
                 };
@@ -760,57 +820,114 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     let mut g2 = VBoxLayout::with_parent(&page2);
     g2.set_spacing(8);
 
-    // -- Aperçu --
-    let preview_grp = GroupBox::new("Aperçu (image par image)").build();
-    let mut gp = VBoxLayout::with_parent(&preview_grp);
+    // -- Lecteur vidéo embarqué --
+    let player_grp = GroupBox::new("Lecteur vidéo").build();
+    let mut gp = VBoxLayout::with_parent(&player_grp);
     gp.set_spacing(4);
-    let preview_label = Label::new("Ouvrez une vidéo pour voir l'aperçu.").build();
-    let preview_label_ptr = preview_label.widget_ptr() as *mut ffi::QLabel;
-    *state.preview_label_ptr.borrow_mut() = Some(preview_label_ptr);
-    gp.add(preview_label);
 
-    let nav_row_w = row_container();
-    let mut nav_row = HBoxLayout::with_parent(&nav_row_w);
-    nav_row.set_spacing(6);
-    let btn_prev = PushButton::new("◀ Précédent")
+    // Zone vidéo : un QVideoWidget créé via le bridge cxx, embarqué dans un
+    // widget conteneur qtrs (qtrs n'expose pas Qt Multimedia).
+    let video_container = Widget::new().build();
+    let vw_ptr = video_widget_create();
+    embed_video_widget(video_container.widget_ptr() as usize, vw_ptr);
+    *state.player.borrow_mut() = player_create(vw_ptr);
+
+    gp.add(video_container);
+
+    // Rangée de contrôles : lecture/pause, stop, slider de position, temps.
+    let ctrl_row_w = row_container();
+    let mut ctrl_row = HBoxLayout::with_parent(&ctrl_row_w);
+    ctrl_row.set_spacing(6);
+    let btn_play = PushButton::new("▶ Lecture")
         .on_clicked({
             let st = Rc::downgrade(&state);
             move || {
                 let Some(st) = st.upgrade() else { return };
-                let idx = *st.cut_preview_idx.borrow();
-                if idx > 0 {
-                    *st.cut_preview_idx.borrow_mut() = idx - 1;
-                    let input = st.input_path.borrow().clone();
-                    let dir = st.preview_dir.borrow().clone().unwrap_or_default();
-                    let _ = st.cmd_tx.send(WorkerCmd::Preview(input, dir, idx - 1));
+                let h = *st.player.borrow();
+                if h == 0 {
+                    st.set_status("Lecteur indisponible.");
+                    return;
+                }
+                if player_is_playing(h) == 1 {
+                    player_pause(h);
+                } else {
+                    player_play(h);
                 }
             }
         })
         .build();
-    let btn_next = PushButton::new("Suivant ▶")
+    let play_btn_ptr = btn_play.widget_ptr() as *mut ffi::QPushButton;
+    *state.play_btn_ptr.borrow_mut() = Some(play_btn_ptr);
+    let btn_stop = PushButton::new("⏹ Stop")
         .on_clicked({
             let st = Rc::downgrade(&state);
             move || {
                 let Some(st) = st.upgrade() else { return };
-                let idx = *st.cut_preview_idx.borrow();
-                let dur = st.cut_probe.borrow().as_ref().map(|p| p.duration_s).unwrap_or(0.0);
-                if (idx as f64) < dur - 1.0 {
-                    *st.cut_preview_idx.borrow_mut() = idx + 1;
-                    let input = st.input_path.borrow().clone();
-                    let dir = st.preview_dir.borrow().clone().unwrap_or_default();
-                    let _ = st.cmd_tx.send(WorkerCmd::Preview(input, dir, idx + 1));
+                let h = *st.player.borrow();
+                if h == 0 {
+                    return;
+                }
+                player_stop(h);
+                player_seek(h, 0);
+            }
+        })
+        .build();
+    // Slider de position 0..1000 (millièmes de la durée). Le glisser émet
+    // valueChanged ; la pompe met aussi la valeur à jour programmatiquement
+    // (garde `slider_sync` pour ne pas reboucler sur un seek).
+    let seek_slider = Slider::horizontal()
+        .range(0, 1000)
+        .on_value_changed({
+            let st = Rc::downgrade(&state);
+            move |v| {
+                let Some(st) = st.upgrade() else { return };
+                if *st.slider_sync.borrow() {
+                    return;
+                }
+                let h = *st.player.borrow();
+                let dur = *st.player_dur_ms.borrow();
+                if h == 0 || dur <= 0 {
+                    return;
+                }
+                player_seek(h, (v as i64) * dur / 1000);
+            }
+        })
+        .build();
+    let seek_ptr = seek_slider.widget_ptr() as *mut ffi::QSlider;
+    *state.seek_slider_ptr.borrow_mut() = Some(seek_ptr);
+    let time_label = Label::new("00:00 / 00:00").build();
+    let time_label_ptr = time_label.widget_ptr() as *mut ffi::QLabel;
+    *state.time_label_ptr.borrow_mut() = Some(time_label_ptr);
+    ctrl_row.add(btn_play);
+    ctrl_row.add(btn_stop);
+    ctrl_row.add(seek_slider);
+    ctrl_row.add(time_label);
+    ctrl_row.add_spacer(Spacer::horizontal_expanding());
+    gp.add(ctrl_row_w);
+
+    // Rangée volume.
+    let vol_row_w = row_container();
+    let mut vol_row = HBoxLayout::with_parent(&vol_row_w);
+    vol_row.set_spacing(6);
+    let vol_label = Label::new("Volume :").build();
+    let vol_slider = Slider::horizontal()
+        .range(0, 100)
+        .on_value_changed({
+            let st = Rc::downgrade(&state);
+            move |v| {
+                let Some(st) = st.upgrade() else { return };
+                let h = *st.player.borrow();
+                if h != 0 {
+                    player_set_volume(h, v as f64 / 100.0);
                 }
             }
         })
         .build();
-    let preview_time = Label::new("").build();
-    let preview_time_ptr = preview_time.widget_ptr() as *mut ffi::QLabel;
-    *state.preview_time_ptr.borrow_mut() = Some(preview_time_ptr);
-    nav_row.add(btn_prev);
-    nav_row.add(preview_time);
-    nav_row.add(btn_next);
-    nav_row.add_spacer(Spacer::horizontal_expanding());
-    gp.add(nav_row_w);
+    vol_slider.set_value(100);
+    vol_row.add(vol_label);
+    vol_row.add(vol_slider);
+    vol_row.add_spacer(Spacer::horizontal_expanding());
+    gp.add(vol_row_w);
 
     // -- Passages à conserver --
     let sel_grp = GroupBox::new("Passages à conserver").build();
@@ -827,6 +944,48 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     let end_edit = LineEdit::new("").build();
     let end_ptr = end_edit.widget_ptr() as *mut ffi::QLineEdit;
     *state.end_ptr.borrow_mut() = Some(end_ptr);
+    // Boutons « marquer » : remplissent les champs avec la position courante
+    // du lecteur vidéo (pratique pour bornir une scène en écoutant).
+    let btn_mark_start = PushButton::new("⏱ Début")
+        .on_clicked({
+            let st = Rc::downgrade(&state);
+            move || {
+                let Some(st) = st.upgrade() else { return };
+                let h = *st.player.borrow();
+                if h == 0 {
+                    st.set_status("Lecteur indisponible.");
+                    return;
+                }
+                let pos = format!("{:.1}", player_position(h) as f64 / 1000.0);
+                if let Some(ptr) = *st.start_ptr.borrow() {
+                    unsafe {
+                        let_cxx_string!(c = pos);
+                        ffi::QLineEdit_setText(ptr, &c);
+                    }
+                };
+            }
+        })
+        .build();
+    let btn_mark_end = PushButton::new("⏱ Fin")
+        .on_clicked({
+            let st = Rc::downgrade(&state);
+            move || {
+                let Some(st) = st.upgrade() else { return };
+                let h = *st.player.borrow();
+                if h == 0 {
+                    st.set_status("Lecteur indisponible.");
+                    return;
+                }
+                let pos = format!("{:.1}", player_position(h) as f64 / 1000.0);
+                if let Some(ptr) = *st.end_ptr.borrow() {
+                    unsafe {
+                        let_cxx_string!(c = pos);
+                        ffi::QLineEdit_setText(ptr, &c);
+                    }
+                };
+            }
+        })
+        .build();
     let btn_add = PushButton::new("+ Ajouter le passage")
         .on_clicked({
             let st = Rc::downgrade(&state);
@@ -852,6 +1011,8 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     mark_row.add(start_edit);
     mark_row.add(end_label);
     mark_row.add(end_edit);
+    mark_row.add(btn_mark_start);
+    mark_row.add(btn_mark_end);
     mark_row.add(btn_add);
     mark_row.add_spacer(Spacer::horizontal_expanding());
 
@@ -910,21 +1071,26 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                 }
                 let mut segs = st.cut_segments.borrow().clone();
                 segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
-                let (res_w_s, fps_s, audio_s) = unsafe {
+                let (res_w_s, res_h_s, fps_s, audio_s, out_dir_s) = unsafe {
                     (
                         read_line(*st.res_w_ptr.borrow()),
+                        read_line(*st.res_h_ptr.borrow()),
                         read_line(*st.fps_ptr.borrow()),
                         read_line(*st.audio_ptr.borrow()),
+                        read_line(*st.out_dir_edit_ptr.borrow()),
                     )
                 };
+                let input = st.input_path.borrow().clone();
                 let p = CutParams {
-                    input: st.input_path.borrow().clone(),
-                    output: default_output(&st.input_path.borrow(), "decoupe", "mp4"),
+                    output: output_path_for(&input, &out_dir_s, "decoupe", "mp4"),
+                    input,
                     segments: segs,
                     use_res: *st.use_res.borrow(),
                     use_fps: *st.use_fps.borrow(),
                     res_w: res_w_s.trim().parse().ok(),
+                    res_h: res_h_s.trim().parse().ok(),
                     fps: fps_s.trim().parse().ok(),
+                    keep_ratio: *st.use_ratio.borrow(),
                     audio_kbps: audio_s.trim().parse().unwrap_or(128),
                 };
                 let _ = st.cmd_tx.send(WorkerCmd::Cut(p));
@@ -948,7 +1114,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     cut_action_row.add(btn_cancel2);
     cut_action_row.add_spacer(Spacer::horizontal_expanding());
 
-    g2.add(preview_grp);
+    g2.add(player_grp);
     g2.add(sel_grp);
     g2.add(cut_action_row_w);
     g2.add_spacer(Spacer::vertical_expanding());
@@ -975,12 +1141,14 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     // wrappers Rust : Qt récupérera tout à la destruction des widgets.
     std::mem::forget(root);
     std::mem::forget(file_row);
+    std::mem::forget(out_row);
     std::mem::forget(target_row);
     std::mem::forget(res_row);
     std::mem::forget(fps_row);
     std::mem::forget(audio_row);
     std::mem::forget(action_row);
-    std::mem::forget(nav_row);
+    std::mem::forget(ctrl_row);
+    std::mem::forget(vol_row);
     std::mem::forget(mark_row);
     std::mem::forget(list_row);
     std::mem::forget(cut_action_row);
@@ -1002,11 +1170,45 @@ fn build_ui(state: Rc<AppState>) -> Widget {
 // ============================================================
 
 fn pump(state: &Rc<AppState>) {
+    // -- Polling du lecteur : position, durée, bouton lecture/pause --
+    let player_h = *state.player.borrow();
+    if player_h != 0 {
+        let dur = player_duration(player_h);
+        *state.player_dur_ms.borrow_mut() = dur;
+        if dur > 0 {
+            let pos = player_position(player_h);
+            if let Some(ptr) = *state.time_label_ptr.borrow() {
+                unsafe {
+                    let_cxx_string!(c = format!(
+                        "{} / {}",
+                        ffmpeg::format_duration(pos as f64 / 1000.0),
+                        ffmpeg::format_duration(dur as f64 / 1000.0)
+                    ));
+                    ffi::QLabel_setText(ptr, &c);
+                }
+            }
+            if let Some(ptr) = *state.seek_slider_ptr.borrow() {
+                *state.slider_sync.borrow_mut() = true;
+                unsafe { ffi::QSlider_setValue(ptr, (pos * 1000 / dur) as i32); }
+                *state.slider_sync.borrow_mut() = false;
+            }
+        }
+        let playing = player_is_playing(player_h) == 1;
+        if playing != *state.last_playing.borrow() {
+            *state.last_playing.borrow_mut() = playing;
+            if let Some(ptr) = *state.play_btn_ptr.borrow() {
+                unsafe {
+                    let_cxx_string!(c = if playing { "⏸ Pause".to_string() } else { "▶ Lecture".to_string() });
+                    ffi::QPushButton_setText(ptr, &c);
+                }
+            }
+        }
+    }
+
     loop {
         match state.rx.try_recv() {
             Ok(WorkerMsg::Probed(probe)) => {
                 *state.probe.borrow_mut() = Some(probe.clone());
-                *state.cut_probe.borrow_mut() = Some(probe.clone());
                 let w = probe.width.to_string();
                 let h = probe.height.to_string();
                 let fps = probe.fps.round() as u32;
@@ -1032,12 +1234,12 @@ fn pump(state: &Rc<AppState>) {
                     ffmpeg::format_duration(probe.duration_s),
                     ffmpeg::format_size(probe.size_bytes)
                 ));
-                // Démarre l'aperçu à la seconde 0.
-                *state.cut_preview_idx.borrow_mut() = 0;
+                // Charge la vidéo dans le lecteur embarqué.
                 let input = state.input_path.borrow().clone();
-                let dir = state.preview_dir.borrow().clone().unwrap_or_default();
-                if !input.is_empty() && !dir.is_empty() {
-                    spawn_preview(input, dir, state.tx.clone(), 0);
+                let player_h = *state.player.borrow();
+                if player_h != 0 && !input.is_empty() {
+                    player_open(player_h, input);
+                    *state.player_dur_ms.borrow_mut() = 0;
                 }
             }
             Ok(WorkerMsg::Progress(frac, text)) => {
@@ -1048,25 +1250,8 @@ fn pump(state: &Rc<AppState>) {
                 state.set_progress(if ok { 1.0 } else { 0.0 });
                 state.set_status(&msg);
             }
-            Ok(WorkerMsg::Preview(frame)) => {
-                if let Some(ptr) = *state.preview_label_ptr.borrow() {
-                    // cxx génère cette fn sûre (aucun type brut dans la signature).
-                    label_show_image(ptr as usize, frame, 860, 420);
-                }
-                let idx = *state.cut_preview_idx.borrow();
-                if let Some(ptr) = *state.preview_time_ptr.borrow() {
-                    unsafe {
-                        let_cxx_string!(c = format!("t = {} s", idx));
-                        ffi::QLabel_setText(ptr, &c);
-                    }
-                }
-            }
             Ok(WorkerMsg::Error(e)) => {
-                if let Some(idx) = e.strip_prefix("PREVIEW_FAIL:") {
-                    state.set_status_owned(format!("Aperçu impossible à la seconde {}.", idx));
-                } else {
-                    state.set_status_owned(format!("Erreur : {}", e));
-                }
+                state.set_status_owned(format!("Erreur : {}", e));
             }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
@@ -1091,12 +1276,6 @@ fn main() {
     let (tx, rx) = channel::<WorkerMsg>();
     let (cmd_tx, cmd_rx) = channel::<WorkerCmd>();
     let state = AppState::new(tx, rx, cmd_tx);
-
-    // Dossier d'aperçu (images extraites par ffmpeg).
-    let preview_dir = std::env::temp_dir().join(format!("evc_preview_{}", std::process::id()));
-    if std::fs::create_dir_all(&preview_dir).is_ok() {
-        *state.preview_dir.borrow_mut() = Some(preview_dir.to_string_lossy().to_string());
-    }
 
     // Worker de commandes : reçoit les ordres de l'UI, lance les threads
     // ffmpeg. Ne capture que des types Send (Sender, Arc<Mutex>) — jamais
@@ -1129,7 +1308,6 @@ fn main() {
                     WorkerCmd::Cancel => {
                         *cancel.lock().unwrap() = true;
                     }
-                    WorkerCmd::Preview(input, dir, idx) => spawn_preview(input, dir, tx.clone(), idx),
                 }
             }
         });

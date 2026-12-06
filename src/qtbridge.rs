@@ -1,8 +1,9 @@
-//! Bridge C++ minimal : affichage d'image dans un QLabel.
+//! Bridge C++ minimal : affichage d'image dans un QLabel + lecteur vidéo
+//! embarqué (Qt Multimedia).
 //!
-//! qtrs 0.5.9 ne fournit ni QLabel::setPixmap ni Qt Multimedia. Cette fonction
-//! unique suffit pour l'aperçu image par image de l'onglet « Couper ».
-//! Le pointeur est passé en `void*` pour éviter tout type opaque concurrent
+//! qtrs 0.5.9 ne fournit ni QLabel::setPixmap ni Qt Multimedia. Ces fonctions
+//! pontent les manques pour l'aperçu et le lecteur de l'onglet « Couper ».
+//! Le pointeur est passé en `usize` pour éviter tout type opaque concurrent
 //! avec ceux du bridge de qtrs.
 
 #[cxx::bridge]
@@ -10,9 +11,30 @@ pub mod qtbridge {
     unsafe extern "C++" {
         include!("evc_bridge.h");
 
-        /// Affiche `path` (image) dans le QLabel `label` (pointeur passé en
-        /// usize car cxx ne supporte pas `*mut c_void`), en respectant
-        /// l'encadrement `max_w` x `max_h` (ratio conservé).
-        fn label_show_image(label: usize, path: String, max_w: i32, max_h: i32);
+        /// Crée un QVideoWidget autonome (pointeur opaque).
+        fn video_widget_create() -> usize;
+
+        /// Installe le QVideoWidget `vw` dans le widget conteneur `container`.
+        fn embed_video_widget(container: usize, vw: usize);
+
+        /// Crée le lecteur avec le QVideoWidget `vw` ; renvoie la poignée
+        /// opaque (0 en cas d'échec).
+        fn player_create(vw: usize) -> usize;
+
+        #[allow(dead_code)]
+        fn player_free(h: usize);
+        fn player_open(h: usize, path: String);
+        fn player_play(h: usize);
+        fn player_pause(h: usize);
+        fn player_stop(h: usize);
+        /// Position courante (ms).
+        fn player_position(h: usize) -> i64;
+        /// Durée totale (ms), 0 si aucun média.
+        fn player_duration(h: usize) -> i64;
+        fn player_seek(h: usize, ms: i64);
+        /// Volume 0.0 .. 1.0.
+        fn player_set_volume(h: usize, v: f64);
+        /// 1 si en lecture, 0 sinon.
+        fn player_is_playing(h: usize) -> i32;
     }
 }

@@ -168,12 +168,30 @@ pub struct EncodeOptions {
     pub input: String,
     pub output: String,
     /// `None` = conserver la résolution source. `Some` = (largeur, hauteur).
-    /// La hauteur est déduite automatiquement (`scale=w:-2`, requis pair par h264).
+    /// Avec `keep_ratio`, seule la largeur est imposée (`scale=w:-2`, la
+    /// hauteur suit le ratio et reste paire — requis par h264) ; sinon la
+    /// boîte `largeur:hauteur` est imposée tel quel.
     pub resolution: Option<(u32, u32)>,
+    /// Conserver le ratio d'origine quand la résolution est forcée.
+    pub keep_ratio: bool,
     /// `None` = conserver les FPS source. `Some` = FPS cible.
     pub fps: Option<u32>,
     pub audio_kbps: u32,
     pub preset: String,
+}
+
+/// Filtre `scale` pour une résolution cible.
+///
+/// - `keep_ratio` : largeur imposée, hauteur déduite du ratio et arrondie au
+///   pair suivant (`scale=w:-2`).
+/// - sinon, hauteur présente : boîte exacte `scale=w:h` (peut déformer).
+/// - sinon : repli `scale=w:-2`.
+pub fn scale_filter(w: u32, h: Option<u32>, keep_ratio: bool) -> String {
+    match (keep_ratio, h) {
+        (true, _) => format!("scale={w}:-2"),
+        (false, Some(h)) => format!("scale={w}:{h}"),
+        (false, None) => format!("scale={w}:-2"),
+    }
 }
 
 /// Construit la commande ffmpeg avec un débit vidéo cible explicite.
@@ -184,8 +202,8 @@ pub fn build_encode_cmd_with_bitrate(opts: &EncodeOptions, video_bitrate_bps: u6
     cmd.arg(&opts.input);
 
     let mut filters: Vec<String> = Vec::new();
-    if let Some((w, _)) = opts.resolution {
-        filters.push(format!("scale={}:-2", w));
+    if let Some((w, h)) = opts.resolution {
+        filters.push(scale_filter(w, Some(h), opts.keep_ratio));
     }
     if let Some(fps) = opts.fps {
         filters.push(format!("fps={}", fps));
@@ -247,11 +265,13 @@ pub struct CutFilter {
 /// puis `concat`. Approche fiable (le concat demuxer avec `inpoint`/`outpoint`
 /// est imprécis : il ignore souvent le `inpoint`). Fonction pure (testable).
 ///
-/// `resolution` = largeur cible (hauteur déduite, paire) ; `fps` = FPS cible.
+/// `resolution` = (largeur, hauteur) cible ; avec `keep_ratio`, seule la
+/// largeur est imposée (hauteur déduite, paire). `fps` = FPS cible.
 pub fn build_cut_filter(
     segments: &[Segment],
     has_audio: bool,
-    resolution: Option<u32>,
+    resolution: Option<(u32, u32)>,
+    keep_ratio: bool,
     fps: Option<u32>,
 ) -> CutFilter {
     let n = segments.len();
@@ -288,8 +308,8 @@ pub fn build_cut_filter(
 
     // Chaîne vidéo finale (mise à l'échelle + FPS) si demandée.
     let mut vfilters: Vec<String> = Vec::new();
-    if let Some(w) = resolution {
-        vfilters.push(format!("scale={w}:-2"));
+    if let Some((w, h)) = resolution {
+        vfilters.push(scale_filter(w, Some(h), keep_ratio));
     }
     if let Some(f) = fps {
         vfilters.push(format!("fps={f}"));
@@ -399,7 +419,7 @@ mod tests {
     #[test]
     fn test_build_cut_filter_single_with_audio() {
         let segs = vec![Segment { start: 2.0, end: 5.0 }];
-        let f = build_cut_filter(&segs, true, None, None);
+        let f = build_cut_filter(&segs, true, None, true, None);
         assert!(f.filter_complex.contains("[0:v]trim=start=2.000:end=5.000,setpts=PTS-STARTPTS[v0]"));
         assert!(f.filter_complex.contains("[0:a]atrim=start=2.000:end=5.000,asetpts=PTS-STARTPTS[a0]"));
         assert!(f.filter_complex.contains("concat=n=1:v=1:a=1[vc][ac]"));
@@ -413,7 +433,7 @@ mod tests {
             Segment { start: 0.0, end: 3.0 },
             Segment { start: 6.0, end: 9.0 },
         ];
-        let f = build_cut_filter(&segs, false, None, None);
+        let f = build_cut_filter(&segs, false, None, true, None);
         assert!(f.filter_complex.contains("[v0][v1]concat=n=2:v=1:a=0[vc]"));
         assert!(!f.filter_complex.contains("atrim"));
         assert_eq!(f.video_label, "[vc]");
@@ -423,10 +443,21 @@ mod tests {
     #[test]
     fn test_build_cut_filter_with_scale_and_fps() {
         let segs = vec![Segment { start: 1.0, end: 4.0 }];
-        let f = build_cut_filter(&segs, true, Some(640), Some(24));
+        // Ratio conservé : seule la largeur est imposée.
+        let f = build_cut_filter(&segs, true, Some((640, 360)), true, Some(24));
         assert!(f.filter_complex.contains("[vc]scale=640:-2,fps=24[vout]"));
         assert_eq!(f.video_label, "[vout]");
         assert_eq!(f.audio_label, Some("[ac]".to_string()));
+        // Sans ratio : boîte exacte.
+        let f = build_cut_filter(&segs, true, Some((640, 360)), false, None);
+        assert!(f.filter_complex.contains("[vc]scale=640:360[vout]"));
+    }
+
+    #[test]
+    fn test_scale_filter() {
+        assert_eq!(scale_filter(1280, Some(720), true), "scale=1280:-2");
+        assert_eq!(scale_filter(1280, Some(720), false), "scale=1280:720");
+        assert_eq!(scale_filter(1280, None, false), "scale=1280:-2");
     }
 
     #[test]
