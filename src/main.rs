@@ -18,9 +18,9 @@ use qtrs::prelude::*;
 use qtrs::ffi;
 use cxx::let_cxx_string;
 use qtbridge::qtbridge::{
-    embed_video_widget, player_create, player_duration, player_is_playing, player_open,
-    player_pause, player_play, player_position, player_seek, player_set_volume, player_stop,
-    video_widget_create,
+    embed_video_widget, install_close_guard, install_drop_filter, player_create, player_duration,
+    player_is_playing, player_open, player_pause, player_play, player_position, player_seek,
+    player_set_volume, player_stop, video_widget_create,
 };
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
@@ -29,6 +29,99 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// --- Guard de fermeture (voir EvcCloseGuard dans evc_bridge.h) ---
+// Ponts entre le filtre d'événements C++ et les Arc de l'état. Une seule
+// instance d'application par processus ; les callbacks ne sont appelés que
+// depuis le thread UI (Qt l'impose). `static` + Mutex/RwLock (Sync requis
+// pour un static) : écrits une fois au démarrage, lus depuis le thread UI.
+static GUARD_BUSY: Mutex<Option<Arc<Mutex<bool>>>> = Mutex::new(None);
+static GUARD_CANCEL: Mutex<Option<Arc<Mutex<bool>>>> = Mutex::new(None);
+/// Chemin du fichier déposé (glisser-déposer) : lu par la pompe UI.
+static DROPPED_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+/// Installe les Arc du guard (appelé une fois, thread UI, avant app.exec()).
+/// SAFETY : doit être appelé avant que le filtre C++ ne soit installé.
+unsafe fn init_guard(busy: Arc<Mutex<bool>>, cancel: Arc<Mutex<bool>>) {
+    if let Ok(mut b) = GUARD_BUSY.lock() {
+        *b = Some(busy);
+    }
+    if let Ok(mut c) = GUARD_CANCEL.lock() {
+        *c = Some(cancel);
+    }
+}
+
+unsafe extern "C" fn guard_busy() -> bool {
+    // SAFETY : appelé uniquement depuis le thread UI (filtre d'événements Qt).
+    GUARD_BUSY
+        .lock()
+        .ok()
+        .and_then(|b| b.clone())
+        .map(|b| b.lock().map(|g| *g).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+unsafe extern "C" fn guard_cancel() {
+    // SAFETY : idem guard_busy.
+    if let Ok(c) = GUARD_CANCEL.lock() {
+        if let Some(c) = c.as_ref() {
+            if let Ok(mut g) = c.lock() {
+                *g = true;
+            }
+        }
+    }
+}
+
+/// Callback du filtre de drop : stocke le chemin pour la pompe UI.
+unsafe extern "C" fn drop_cb(path_ptr: usize) {
+    if path_ptr == 0 {
+        return;
+    }
+    // Le pointeur C (UTF-8, NUL-terminé) n'est valide que pendant l'appel.
+    let mut buf = Vec::new();
+    let mut p = path_ptr as *const u8;
+    unsafe {
+        while *p != 0 {
+            buf.push(*p);
+            p = p.add(1);
+        }
+    }
+    if let Ok(s) = String::from_utf8(buf) {
+        // SAFETY : appelé depuis le thread UI (filtre d'événements Qt) ;
+        // DROPPED_PATH est pris par la pompe (même thread).
+        if let Ok(mut d) = DROPPED_PATH.lock() {
+            *d = Some(s);
+        }
+    }
+}
+
+/// Applique un fichier (déposé ou choisi via « Ouvrir… ») : remplit les
+/// champs, lance la sonde. Thread UI uniquement.
+fn apply_file(state: &Rc<AppState>, path: String) {
+    if let Some(ptr) = *state.input_edit_ptr.borrow() {
+        unsafe {
+            let_cxx_string!(c = path.clone());
+            ffi::QLineEdit_setText(ptr, &c);
+        }
+    }
+    // Dossier de sortie par défaut : celui du fichier d'origine.
+    let parent = Path::new(&path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_string_lossy()
+        .to_string();
+    if let Some(ptr) = *state.out_dir_edit_ptr.borrow() {
+        unsafe {
+            let_cxx_string!(c = parent.clone());
+            ffi::QLineEdit_setText(ptr, &c);
+        }
+    }
+    *state.out_dir.borrow_mut() = parent;
+    *state.input_path.borrow_mut() = path.clone();
+    let _ = state.cmd_tx.send(WorkerCmd::OpenFile(path));
+    state.set_status("Analyse…");
+}
 
 use ffmpeg::{Probe, Segment};
 
@@ -46,6 +139,25 @@ enum WorkerMsg {
     /// Erreur (texte). Réservé : le worker signale les échecs via `Done`.
     #[allow(dead_code)]
     Error(String),
+}
+
+/// Instant de démarrage d'une tâche ffmpeg (pour elapsed/ETA dans l'UI).
+/// Thread UI uniquement (écrit par la pompe, lu par les workers via clone).
+#[derive(Clone)]
+struct TaskClock {
+    start: Instant,
+}
+
+impl TaskClock {
+    fn now() -> Self {
+        TaskClock {
+            start: Instant::now(),
+        }
+    }
+    /// Temps écoulé depuis le début de la tâche.
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
 }
 
 /// Paramètres d'encodage, construits par l'UI au clic (tout est possessif :
@@ -409,6 +521,9 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
 
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
+            let clock = TaskClock::now();
+            let mut last_frac: f64 = 0.0;
+            let mut last_time: Option<Instant> = None;
             for line in reader.lines() {
                 if *cancel.lock().unwrap() {
                     let _ = child.kill();
@@ -422,10 +537,28 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
                         if let Some(v) = l.strip_prefix("out_time_ms=") {
                             if let Ok(us) = v.parse::<f64>() {
                                 let frac = (us / 1_000_000.0) / duration;
-                                let _ = tx.send(WorkerMsg::Progress(
-                                    frac.clamp(0.0, 0.99),
-                                    format!("Encodage… {:.0}%", frac * 100.0),
-                                ));
+                                let frac = frac.clamp(0.0, 0.99);
+                                // Vitesse et temps restant : dérivée de la
+                                // progression entre deux rapports ffmpeg.
+                                let now = Instant::now();
+                                let mut status = format!("Encodage… {:.0}%", frac * 100.0);
+                                if let Some(prev) = last_time {
+                                    let dt = now.duration_since(prev).as_secs_f64();
+                                    let df = frac - last_frac;
+                                    if dt > 0.5 && df > 0.001 {
+                                        let speed = df / dt; // fraction/seconde
+                                        let eta = (1.0 - frac) / speed;
+                                        status = format!(
+                                            "Encodage… {:.0}% — {} écoulées, ~{} restantes",
+                                            frac * 100.0,
+                                            ffmpeg::format_duration(clock.elapsed().as_secs_f64()),
+                                            ffmpeg::format_duration(eta),
+                                        );
+                                    }
+                                }
+                                last_frac = frac;
+                                last_time = Some(now);
+                                let _ = tx.send(WorkerMsg::Progress(frac, status));
                             }
                         }
                     }
@@ -519,6 +652,9 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
 
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
+            let clock = TaskClock::now();
+            let mut last_frac: f64 = 0.0;
+            let mut last_time: Option<Instant> = None;
             for line in reader.lines() {
                 if *cancel.lock().unwrap() {
                     let _ = child.kill();
@@ -532,10 +668,26 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
                         if let Some(v) = l.strip_prefix("out_time_ms=") {
                             if let Ok(us) = v.parse::<f64>() {
                                 let frac = (us / 1_000_000.0) / total_dur.max(0.001);
-                                let _ = tx.send(WorkerMsg::Progress(
-                                    frac.clamp(0.0, 0.99),
-                                    format!("Découpe… {:.0}%", frac * 100.0),
-                                ));
+                                let frac = frac.clamp(0.0, 0.99);
+                                let now = Instant::now();
+                                let mut status = format!("Découpe… {:.0}%", frac * 100.0);
+                                if let Some(prev) = last_time {
+                                    let dt = now.duration_since(prev).as_secs_f64();
+                                    let df = frac - last_frac;
+                                    if dt > 0.5 && df > 0.001 {
+                                        let speed = df / dt;
+                                        let eta = (1.0 - frac) / speed;
+                                        status = format!(
+                                            "Découpe… {:.0}% — {} écoulées, ~{} restantes",
+                                            frac * 100.0,
+                                            ffmpeg::format_duration(clock.elapsed().as_secs_f64()),
+                                            ffmpeg::format_duration(eta),
+                                        );
+                                    }
+                                }
+                                last_frac = frac;
+                                last_time = Some(now);
+                                let _ = tx.send(WorkerMsg::Progress(frac, status));
                             }
                         }
                     }
@@ -1347,6 +1499,12 @@ fn build_ui(state: Rc<AppState>) -> Widget {
 // ============================================================
 
 fn pump(state: &Rc<AppState>) {
+    // -- Glisser-déposer : un fichier a-t-il été déposé ? --
+    let dropped = DROPPED_PATH.lock().ok().and_then(|mut d| d.take());
+    if let Some(path) = dropped {
+        apply_file(state, path);
+    }
+
     // -- Polling du lecteur : position, durée, bouton lecture/pause --
     let player_h = *state.player.borrow();
     if player_h != 0 {
@@ -1504,6 +1662,18 @@ fn main() {
     let (cmd_tx, cmd_rx) = channel::<WorkerCmd>();
     let state = AppState::new(tx, rx, cmd_tx);
 
+    // --- Guard de fermeture : avertissement si une tâche ffmpeg tourne ---
+    // Le filtre C++ (EvcCloseGuard) appelle des pointeurs de fonction SANS
+    // argument. On les implemente avec des `static mut` (une seule instance
+    // d'application par processus ; les callbacks ne tournent que depuis le
+    // thread UI — Qt l'impose — donc pas de concurrence ici). Les Arc sont
+    // conservés dans `state` et dans les statiques.
+    unsafe { init_guard(state.busy.clone(), state.cancel.clone()) };
+    install_close_guard(
+        guard_busy as *const () as usize,
+        guard_cancel as *const () as usize,
+    );
+
     // Worker de commandes : reçoit les ordres de l'UI, lance les threads
     // ffmpeg. Ne capture que des types Send (Sender, Arc<Mutex>) — jamais
     // de Rc ni de RefCell (règle 30).
@@ -1542,6 +1712,9 @@ fn main() {
 
     let window = build_ui(state.clone());
     window.show();
+
+    // Filtre glisser-déposer sur la fenêtre principale (callback → pompe UI).
+    install_drop_filter(window.widget_ptr() as usize, drop_cb as *const () as usize);
 
     // Hook smoke test : EVC_SMOKE_MS=<ms> → sortie propre après ce délai.
     if let Ok(ms) = std::env::var("EVC_SMOKE_MS") {

@@ -1,6 +1,6 @@
 [package]
 name = "easy-video-compressor"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Ré-encodeur vidéo simple : taille cible, résolution (préréglages), FPS, GPU, lecteur embarqué et découpe de scènes (clone de tinyvid)"
 license = "GPL-3.0-or-later"

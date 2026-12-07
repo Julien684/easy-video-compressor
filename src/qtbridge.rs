@@ -36,5 +36,17 @@ pub mod qtbridge {
         fn player_set_volume(h: usize, v: f64);
         /// 1 si en lecture, 0 sinon.
         fn player_is_playing(h: usize) -> i32;
+
+        /// Installe le guard de fermeture : avertissement + annulation de la
+        /// fermeture si une tâche ffmpeg est en cours. `busy_fn` / `cancel_fn`
+        /// sont des pointeurs de fonction bruts (les Arc restent vivants
+        /// côté Rust). Retourne 1 si installé.
+        fn install_close_guard(busy_fn: usize, cancel_fn: usize) -> i32;
+
+        /// Installe le filtre glisser-déposer sur la fenêtre `w` ; `drop_fn`
+        /// est un `extern "C" fn(usize)` appelé dans le thread UI avec le
+        /// chemin du fichier déposé (pointeur C, UTF-8, valide pendant
+        /// l'appel). Retourne 1 si installé.
+        fn install_drop_filter(w: usize, drop_fn: usize) -> i32;
     }
 }

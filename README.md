@@ -19,6 +19,11 @@ Le **dossier de sortie** est configurable (bouton « Parcourir… ») ; à défa
 sortie est écrite dans le dossier du fichier d'origine, nommée
 `<nom>-compresser.mp4` / `<nom>-decoupe.mp4`.
 
+**Glisser-déposer** : déposez un fichier vidéo sur la fenêtre pour l'ouvrir.
+Pendant un encodage, la progression affiche le temps écoulé et une estimation
+du temps restant ; fermer la fenêtre pendant une tâche propose d'interrompre
+l'encodage et de quitter, ou d'annuler.
+
 Le traitement média s'appuie sur `ffmpeg` / `ffprobe` (détection automatique,
 aucune configuration). L'interface est 100 % Qt6 (crate `qtrs`), avec un
 micro-bridge cxx pour le lecteur vidéo (qtrs n'expose pas Qt Multimedia).
@@ -38,10 +43,10 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Paquet `.eopkg` direct (release `v0.3.1`)
+### Paquet `.eopkg` direct (release `v0.3.2`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-0.3.1-1-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-0.3.2-2-1-x86_64.eopkg
 ```
 
 ### Binaire nu
@@ -49,7 +54,7 @@ sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/d
 (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
@@ -90,6 +95,10 @@ The **output folder** is configurable (« Browse… » button); by default the o
 is written next to the source file, named `<name>-compresser.mp4` /
 `<name>-decoupe.mp4`.
 
+**Drag & drop**: drop a video file onto the window to open it. During an
+encode the progress bar shows elapsed time and an estimated time remaining;
+closing the window mid-task offers to stop the encode and quit, or cancel.
+
 Media processing relies on `ffmpeg` / `ffprobe` (auto-detected, no configuration).
 The UI is 100% Qt6 (the `qtrs` crate), with a tiny cxx bridge for the video player
 (qtrs does not expose Qt Multimedia).
@@ -109,10 +118,10 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Direct `.eopkg` package (release `v0.3.1`)
+### Direct `.eopkg` package (release `v0.3.2`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-0.3.1-1-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-0.3.2-2-1-x86_64.eopkg
 ```
 
 ### Bare binary
@@ -120,7 +129,7 @@ sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/d
 (no install, needs Qt6 + Multimedia + ffmpeg present):
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.1/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
