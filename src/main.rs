@@ -233,7 +233,10 @@ fn quantize_eta(secs: f64) -> f64 {
 struct EncodeParams {
     input: String,
     output: String,
+    /// Taille cible, convertie en Mo (l'unité choisie est déjà appliquée).
     target_mb: Option<f64>,
+    /// Taille cible telle que saisie, pour l'affichage (« 1.5 Go »).
+    target_text: String,
     use_target: bool,
     use_res: bool,
     use_fps: bool,
@@ -321,6 +324,8 @@ struct AppState {
     input_edit_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     out_dir_edit_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     target_edit_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
+    /// Unité de la taille cible : « Mo » ou « Go ».
+    target_unit_ptr: RefCell<Option<*mut ffi::QComboBox>>,
     res_w_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     res_h_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     fps_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
@@ -368,6 +373,7 @@ impl AppState {
             input_edit_ptr: RefCell::new(None),
             out_dir_edit_ptr: RefCell::new(None),
             target_edit_ptr: RefCell::new(None),
+            target_unit_ptr: RefCell::new(None),
             res_w_ptr: RefCell::new(None),
             res_h_ptr: RefCell::new(None),
             fps_ptr: RefCell::new(None),
@@ -435,6 +441,26 @@ impl AppState {
 // ============================================================
 // Helpers
 // ============================================================
+
+/// Formate une quantité saisie : entier si possible, sinon deux décimales
+/// (ex. 700 → « 700 », 1.5 → « 1.50 »).
+fn format_quantity(v: f64) -> String {
+    if (v - v.round()).abs() < 0.001 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.2}", v)
+    }
+}
+
+/// Convertit une taille saisie vers l'unité interne (Mo).
+/// 1 Go = 1000 Mo, cohérent avec le calcul du débit en octets décimaux.
+fn target_to_mb(value: f64, unit: &str) -> f64 {
+    if unit == "Go" {
+        value * 1000.0
+    } else {
+        value
+    }
+}
 
 fn parse_time(s: &str) -> Option<f64> {
     let s = s.trim();
@@ -569,7 +595,11 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
         if video_bitrate > 0 {
             let _ = tx.send(WorkerMsg::Progress(
                 0.0,
-                format!("Débit vidéo calculé : {} (cible {} Mo)", ffmpeg::format_bitrate(video_bitrate), p.target_mb.unwrap_or(0.0)),
+                format!(
+                    "Débit vidéo calculé : {} (cible {})",
+                    ffmpeg::format_bitrate(video_bitrate),
+                    p.target_text
+                ),
             ));
         }
 
@@ -898,12 +928,15 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     let target_row_w = row_container();
     let mut target_row = HBoxLayout::with_parent(&target_row_w);
     target_row.set_spacing(6);
-    let target_label = Label::new("Taille cible (Mo) :").build();
+    let target_label = Label::new("Taille cible :").build();
     let target_edit = LineEdit::new("").build();
+    let target_unit = ComboBox::new().items(&["Mo", "Go"]).build();
     let target_edit_ptr = target_edit.widget_ptr() as *mut ffi::QLineEdit;
     *state.target_edit_ptr.borrow_mut() = Some(target_edit_ptr);
+    *state.target_unit_ptr.borrow_mut() = Some(target_unit.widget_ptr() as *mut ffi::QComboBox);
     target_row.add(target_label);
     target_row.add(target_edit);
+    target_row.add(target_unit);
     target_row.add_spacer(Spacer::horizontal_expanding());
     gt.add(cb_target);
     gt.add(target_row_w);
@@ -1153,10 +1186,24 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     )
                 };
                 let input = st.input_path.borrow().clone();
+                let unit = unsafe {
+                    match *st.target_unit_ptr.borrow() {
+                        Some(p) => ffi::QComboBox_currentText(p),
+                        None => "Mo".to_string(),
+                    }
+                };
+                // 1 Go = 1000 Mo (le débit cible se calcule en octets décimaux).
+                let value: Option<f64> = target_s.trim().replace(',', ".").parse().ok();
+                let target_mb = value.map(|v| target_to_mb(v, &unit));
+                let target_text = match value {
+                    Some(v) => format!("{} {}", format_quantity(v), unit),
+                    None => String::new(),
+                };
                 let p = EncodeParams {
                     output: output_path_for(&input, &out_dir_s, "compresser", "mp4"),
                     input,
-                    target_mb: target_s.trim().parse().ok(),
+                    target_mb,
+                    target_text,
                     use_target: *st.use_target.borrow(),
                     use_res: *st.use_res.borrow(),
                     use_fps: *st.use_fps.borrow(),
@@ -1855,5 +1902,15 @@ mod eta_tests {
         assert_eq!(quantize_eta(43.0), 45.0);
         assert_eq!(quantize_eta(247.0), 240.0);
         assert_eq!(quantize_eta(3600.0), 3600.0);
+    }
+
+    #[test]
+    fn unites_de_taille_cible() {
+        assert_eq!(target_to_mb(700.0, "Mo"), 700.0);
+        assert_eq!(target_to_mb(1.5, "Go"), 1500.0);
+        assert_eq!(target_to_mb(2.0, "Go"), 2000.0);
+        // Affichage: entier sans décimales, sinon deux chiffres.
+        assert_eq!(format_quantity(700.0), "700");
+        assert_eq!(format_quantity(1.5), "1.50");
     }
 }
