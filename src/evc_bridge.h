@@ -134,3 +134,141 @@ inline int player_is_playing(uintptr_t h) {
     }
     return p->player->playbackState() == QMediaPlayer::PlayingState ? 1 : 0;
 }
+
+// ---------------------------------------------------------------------------
+// Guard de fermeture : avertissement si une tâche ffmpeg est en cours.
+//
+// qtrs 0.5.9 n'expose ni closeEvent ni les signaux QApplication. On installe
+// un filtre d'événements sur l'application : quand la fenêtre principale est
+// sur le point de se fermer (QWidget::close → QCloseEvent), on demande
+// confirmation ; « Non » (ou fermeture pendant la boîte de dialogue) annule
+// la fermeture. La boîte de dialogue est modale et bloque la boucle Qt :
+// le filtre peut donc se ré-exécuter pendant qu'elle est affichée — on le
+// neutralise avec un drapeau pour ne pas empiler les boîtes.
+// ---------------------------------------------------------------------------
+
+#include <QApplication>
+#include <QCloseEvent>
+#include <QEvent>
+#include <QMessageBox>
+#include <QObject>
+
+class EvcCloseGuard : public QObject {
+public:
+    EvcCloseGuard(std::function<bool()> busy_fn, std::function<void()> cancel_fn,
+                  QObject* parent)
+        : QObject(parent), busy_fn_(std::move(busy_fn)), cancel_fn_(std::move(cancel_fn)) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() != QEvent::Close || dialog_open_ || !busy_fn_()) {
+            return QObject::eventFilter(watched, event);
+        }
+        dialog_open_ = true;
+        auto result = QMessageBox::question(
+            nullptr, "Tâche en cours",
+            "Une conversion est en cours.\nL'arrêter et quitter, ou annuler ?",
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        dialog_open_ = false;
+        if (result != QMessageBox::Yes) {
+            return false;  // ignore le closeEvent → la fenêtre reste ouverte
+        }
+        if (cancel_fn_) {
+            cancel_fn_();  // tue le processus ffmpeg
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    std::function<bool()> busy_fn_;
+    std::function<void()> cancel_fn_;
+    bool dialog_open_ = false;
+};
+
+/// Installe le guard de fermeture sur l'application courante (singleton Qt).
+/// Les callbacks sont passés en pointeurs de fonction bruts (les Arc/Mutex
+/// restent vivants côté Rust — see main()). Retourne 1 si installé, 0 si
+/// aucune application Qt n'existe.
+inline int install_close_guard(uintptr_t busy_fn, uintptr_t cancel_fn) {
+    auto* a = QApplication::instance();
+    if (!a) {
+        return 0;
+    }
+    auto* g = new EvcCloseGuard(
+        [busy_fn]() {
+            auto* f = reinterpret_cast<bool (*)()>(busy_fn);
+            return f && f();
+        },
+        [cancel_fn]() {
+            auto* f = reinterpret_cast<void (*)()>(cancel_fn);
+            if (f) {
+                f();
+            }
+        },
+        a);
+    a->installEventFilter(g);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Glisser-déposer d'un fichier vidéo sur la fenêtre.
+//
+// qtrs n'expose ni dropEvent ni les signaux de drag. On installe un filtre
+// sur la fenêtre : DragEnter/DragMove acceptent la action Copy (le curseur
+// change en « copier »), Drop lit la première URL et l'indique via un
+// callback Rust qui reçoit le chemin en const char* (UTF-8).
+// ---------------------------------------------------------------------------
+
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QUrl>
+
+class EvcDropFilter : public QObject {
+public:
+    using DropFn = void (*)(const char*);
+    EvcDropFilter(DropFn fn, QObject* parent) : QObject(parent), fn_(fn) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto* de = static_cast<QDragEnterEvent*>(event);
+            if (de->mimeData()->hasUrls() && !de->mimeData()->urls().isEmpty()) {
+                de->acceptProposedAction();
+                return true;
+            }
+            return false;
+        }
+        if (event->type() == QEvent::Drop) {
+            auto* de = static_cast<QDropEvent*>(event);
+            const auto urls = de->mimeData()->urls();
+            if (!urls.isEmpty()) {
+                const QString path = urls.first().toLocalFile();
+                if (!path.isEmpty() && fn_) {
+                    // QByteArray temporaire : le pointeur n'est valide que
+                    // pendant l'appel du callback (contrat documenté).
+                    const QByteArray utf8 = path.toUtf8();
+                    fn_(utf8.constData());
+                }
+                de->acceptProposedAction();
+                return true;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    DropFn fn_;
+};
+
+/// Installe le filtre de drop sur la fenêtre `w`. Retourne 1 si installé.
+inline int install_drop_filter(uintptr_t w, uintptr_t drop_fn) {
+    auto* widget = reinterpret_cast<QWidget*>(w);
+    if (!widget) {
+        return 0;
+    }
+    widget->setAcceptDrops(true);
+    auto* f = new EvcDropFilter(reinterpret_cast<EvcDropFilter::DropFn>(drop_fn), widget);
+    widget->installEventFilter(f);
+    return 1;
+}
