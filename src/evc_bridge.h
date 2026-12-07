@@ -155,23 +155,42 @@ inline int player_is_playing(uintptr_t h) {
 
 class EvcCloseGuard : public QObject {
 public:
+    /// Boîte de confirmation ; injectable pour les tests (défaut : QMessageBox).
+    using ConfirmFn = std::function<QMessageBox::StandardButton(QWidget*)>;
+
     EvcCloseGuard(std::function<bool()> busy_fn, std::function<void()> cancel_fn,
-                  QObject* parent)
-        : QObject(parent), busy_fn_(std::move(busy_fn)), cancel_fn_(std::move(cancel_fn)) {}
+                  QObject* parent, ConfirmFn confirm_fn = nullptr)
+        : QObject(parent), busy_fn_(std::move(busy_fn)), cancel_fn_(std::move(cancel_fn)),
+          confirm_fn_(std::move(confirm_fn)) {}
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
-        if (event->type() != QEvent::Close || dialog_open_ || !busy_fn_()) {
+        if (event->type() != QEvent::Close) {
+            return QObject::eventFilter(watched, event);
+        }
+        auto* close_ev = static_cast<QCloseEvent*>(event);
+        if (dialog_open_ || !busy_fn_()) {
             return QObject::eventFilter(watched, event);
         }
         dialog_open_ = true;
-        auto result = QMessageBox::question(
-            nullptr, "Tâche en cours",
-            "Une conversion est en cours.\nL'arrêter et quitter, ou annuler ?",
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        auto* parent = qobject_cast<QWidget*>(watched);
+        auto result = confirm_fn_
+            ? confirm_fn_(parent)
+            : QMessageBox::question(
+                  parent, "Tâche en cours",
+                  "Une conversion est en cours.\nL'arrêter et quitter, ou annuler ?",
+                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
         dialog_open_ = false;
         if (result != QMessageBox::Yes) {
-            return false;  // ignore le closeEvent → la fenêtre reste ouverte
+            // Renvoyer false laisserait Qt fermer la fenêtre : il faut
+            // explicitement ignorer l'événement et la garder visible.
+            close_ev->ignore();
+            if (parent) {
+                parent->show();
+                parent->raise();
+                parent->activateWindow();
+            }
+            return true;  // événement consommé
         }
         if (cancel_fn_) {
             cancel_fn_();  // tue le processus ffmpeg
@@ -182,6 +201,7 @@ protected:
 private:
     std::function<bool()> busy_fn_;
     std::function<void()> cancel_fn_;
+    ConfirmFn confirm_fn_;
     bool dialog_open_ = false;
 };
 
