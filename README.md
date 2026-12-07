@@ -4,7 +4,7 @@ Ré-encodeur vidéo simple — clone de [tinyvid](https://github.com/pedromxavie
 
 Deux fonctions, deux onglets :
 
-- **Compresser** — visez une **taille de fichier cible** (en Mo) : le débit vidéo est
+- **Compresser** — visez une **taille de fichier cible** (en Mo ou en Go, au choix) : le débit vidéo est
   calculé automatiquement à partir de la durée. Vous pouvez aussi **forcer la
   résolution** (largeur), **forcer les FPS**, et choisir de **conserver le ratio
   d'origine** (la hauteur est alors déduite et arrondie au pair, requis par h264).
@@ -43,10 +43,10 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Paquet `.eopkg` direct (release `v0.3.3`)
+### Paquet `.eopkg` direct (release `v0.3.4`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-0.3.3-3-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-0.3.4-4-1-x86_64.eopkg
 ```
 
 ### Binaire nu
@@ -54,7 +54,7 @@ sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/d
 (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
@@ -81,7 +81,7 @@ Simple video re-encoder — a Rust / Qt6 clone of [tinyvid](https://github.com/p
 
 Two features, two tabs:
 
-- **Compress** — target a **file size** (in MB): the video bitrate is computed
+- **Compress** — target a **file size** (in MB or GB, your choice): the video bitrate is computed
   automatically from the duration. You can also **force the resolution** (width),
   **force the FPS**, and choose to **keep the original aspect ratio** (the height
   is then derived and rounded to even, as required by h264). Quality preset
@@ -118,10 +118,10 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Direct `.eopkg` package (release `v0.3.3`)
+### Direct `.eopkg` package (release `v0.3.4`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-0.3.3-3-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-0.3.4-4-1-x86_64.eopkg
 ```
 
 ### Bare binary
@@ -129,7 +129,7 @@ sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/d
 (no install, needs Qt6 + Multimedia + ffmpeg present):
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```

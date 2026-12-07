@@ -20,8 +20,8 @@ SRC_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
 OUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else SRC_DIR
 
 PACKAGE_NAME   = "easy-video-compressor"
-VERSION        = "0.3.3"   # must match version in Cargo.toml
-RELEASE        = 3         # bump on every republish — pisi compares ONLY the release
+VERSION        = "0.3.4"   # must match version in Cargo.toml
+RELEASE        = 4         # bump on every republish — pisi compares ONLY the release
 DIST_RELEASE   = 1
 ARCH           = "x86_64"
 DIST_NAME      = "Solus"
