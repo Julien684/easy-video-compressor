@@ -49,6 +49,18 @@ sudo eopkg install easy-video-compressor
 sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-0.3.4-4-1-x86_64.eopkg
 ```
 
+### Paquets `.deb` et `.rpm` (release `v0.3.4`)
+
+```bash
+# Debian / Ubuntu
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor_0.3.4-1_amd64.deb
+sudo apt install ./easy-video-compressor_0.3.4-1_amd64.deb
+
+# Fedora / openSUSE
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-0.3.4-1.x86_64.rpm
+sudo dnf install ./easy-video-compressor-0.3.4-1.x86_64.rpm   # ou: sudo zypper install ./easy-video-compressor-0.3.4-1.x86_64.rpm
+```
+
 ### Binaire nu
 
 (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
@@ -122,6 +134,18 @@ sudo eopkg install easy-video-compressor
 
 ```bash
 sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-0.3.4-4-1-x86_64.eopkg
+```
+
+### `.deb` and `.rpm` packages (release `v0.3.4`)
+
+```bash
+# Debian / Ubuntu
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor_0.3.4-1_amd64.deb
+sudo apt install ./easy-video-compressor_0.3.4-1_amd64.deb
+
+# Fedora / openSUSE
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.4/easy-video-compressor-0.3.4-1.x86_64.rpm
+sudo dnf install ./easy-video-compressor-0.3.4-1.x86_64.rpm   # or: sudo zypper install ./easy-video-compressor-0.3.4-1.x86_64.rpm
 ```
 
 ### Bare binary

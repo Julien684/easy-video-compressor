@@ -1,2 +1,5 @@
 /target
 *.eopkg
+*.deb
+*.rpm
+/dist
