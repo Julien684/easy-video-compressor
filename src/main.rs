@@ -160,6 +160,73 @@ impl TaskClock {
     }
 }
 
+/// Estime le temps restant à partir de la fraction de durée déjà traitée.
+///
+/// ffmpeg émet ses rapports à intervalles irréguliers : une dérivée
+/// instantanée entre deux rapports fait donc bondir l'ETA. On lisse la
+/// vitesse (moyenne exponentielle, constante de temps ~6 s) et on arrondit
+/// le résultat affiché, pour un compteur qui ne « saute » plus.
+struct EtaTracker {
+    prev_frac: f64,
+    prev_at: Instant,
+    speed: Option<f64>, // fraction de la durée traitée par seconde
+}
+
+impl EtaTracker {
+    fn new() -> Self {
+        Self {
+            prev_frac: 0.0,
+            prev_at: Instant::now(),
+            speed: None,
+        }
+    }
+
+    /// Met à jour l'estimation ; renvoie l'ETA en secondes (None tant que la
+    /// vitesse n'est pas connue).
+    fn observe(&mut self, frac: f64) -> Option<f64> {
+        let now = Instant::now();
+        let dt = now.duration_since(self.prev_at).as_secs_f64();
+        self.prev_at = now;
+        self.step(frac, dt)
+    }
+
+    /// Cœur du calcul, séparé de l'horloge pour être testable.
+    fn step(&mut self, frac: f64, dt: f64) -> Option<f64> {
+        let df = frac - self.prev_frac;
+        if dt >= 0.05 {
+            if df > 0.0 {
+                let inst = df / dt;
+                let tau = 6.0;
+                let alpha = 1.0 - (-dt / tau).exp();
+                self.speed = Some(match self.speed {
+                    Some(s) => s + alpha * (inst - s),
+                    None => inst,
+                });
+            }
+            self.prev_frac = frac;
+        }
+        let speed = self.speed?;
+        if speed <= 0.0 || frac <= 0.0 {
+            return None;
+        }
+        Some((1.0 - frac) / speed)
+    }
+}
+
+/// Arrondit l'ETA affichée : précise quand elle est courte, grossière quand
+/// elle est longue — c'est ce qui évite le clignotement du chiffre.
+fn quantize_eta(secs: f64) -> f64 {
+    if secs < 10.0 {
+        secs
+    } else if secs < 60.0 {
+        (secs / 5.0).round() * 5.0
+    } else if secs < 600.0 {
+        (secs / 30.0).round() * 30.0
+    } else {
+        (secs / 60.0).round() * 60.0
+    }
+}
+
 /// Paramètres d'encodage, construits par l'UI au clic (tout est possessif :
 /// le worker n'a jamais accès aux RefCell de l'UI —Send garanti).
 #[derive(Clone)]
@@ -522,8 +589,7 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             let clock = TaskClock::now();
-            let mut last_frac: f64 = 0.0;
-            let mut last_time: Option<Instant> = None;
+            let mut eta_tracker = EtaTracker::new();
             for line in reader.lines() {
                 if *cancel.lock().unwrap() {
                     let _ = child.kill();
@@ -538,26 +604,20 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
                             if let Ok(us) = v.parse::<f64>() {
                                 let frac = (us / 1_000_000.0) / duration;
                                 let frac = frac.clamp(0.0, 0.99);
-                                // Vitesse et temps restant : dérivée de la
-                                // progression entre deux rapports ffmpeg.
-                                let now = Instant::now();
-                                let mut status = format!("Encodage… {:.0}%", frac * 100.0);
-                                if let Some(prev) = last_time {
-                                    let dt = now.duration_since(prev).as_secs_f64();
-                                    let df = frac - last_frac;
-                                    if dt > 0.5 && df > 0.001 {
-                                        let speed = df / dt; // fraction/seconde
-                                        let eta = (1.0 - frac) / speed;
-                                        status = format!(
-                                            "Encodage… {:.0}% — {} écoulées, ~{} restantes",
-                                            frac * 100.0,
-                                            ffmpeg::format_duration(clock.elapsed().as_secs_f64()),
-                                            ffmpeg::format_duration(eta),
-                                        );
+                                let eta = eta_tracker.observe(frac);
+                                let mut status = format!(
+                                    "Encodage… {:.0}% — {} écoulées",
+                                    frac * 100.0,
+                                    ffmpeg::format_duration(clock.elapsed().as_secs_f64()),
+                                );
+                                if frac > 0.02 {
+                                    if let Some(eta) = eta {
+                                        status.push_str(&format!(
+                                            ", ~{} restantes",
+                                            ffmpeg::format_duration(quantize_eta(eta)),
+                                        ));
                                     }
                                 }
-                                last_frac = frac;
-                                last_time = Some(now);
                                 let _ = tx.send(WorkerMsg::Progress(frac, status));
                             }
                         }
@@ -653,8 +713,7 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             let clock = TaskClock::now();
-            let mut last_frac: f64 = 0.0;
-            let mut last_time: Option<Instant> = None;
+            let mut eta_tracker = EtaTracker::new();
             for line in reader.lines() {
                 if *cancel.lock().unwrap() {
                     let _ = child.kill();
@@ -669,24 +728,20 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
                             if let Ok(us) = v.parse::<f64>() {
                                 let frac = (us / 1_000_000.0) / total_dur.max(0.001);
                                 let frac = frac.clamp(0.0, 0.99);
-                                let now = Instant::now();
-                                let mut status = format!("Découpe… {:.0}%", frac * 100.0);
-                                if let Some(prev) = last_time {
-                                    let dt = now.duration_since(prev).as_secs_f64();
-                                    let df = frac - last_frac;
-                                    if dt > 0.5 && df > 0.001 {
-                                        let speed = df / dt;
-                                        let eta = (1.0 - frac) / speed;
-                                        status = format!(
-                                            "Découpe… {:.0}% — {} écoulées, ~{} restantes",
-                                            frac * 100.0,
-                                            ffmpeg::format_duration(clock.elapsed().as_secs_f64()),
-                                            ffmpeg::format_duration(eta),
-                                        );
+                                let eta = eta_tracker.observe(frac);
+                                let mut status = format!(
+                                    "Découpe… {:.0}% — {} écoulées",
+                                    frac * 100.0,
+                                    ffmpeg::format_duration(clock.elapsed().as_secs_f64()),
+                                );
+                                if frac > 0.02 {
+                                    if let Some(eta) = eta {
+                                        status.push_str(&format!(
+                                            ", ~{} restantes",
+                                            ffmpeg::format_duration(quantize_eta(eta)),
+                                        ));
                                     }
                                 }
-                                last_frac = frac;
-                                last_time = Some(now);
                                 let _ = tx.send(WorkerMsg::Progress(frac, status));
                             }
                         }
@@ -1752,4 +1807,53 @@ fn selftest() {
     let list = ffmpeg::build_concat_list(&[Segment { start: 1.0, end: 4.0 }], "x.mp4");
     println!("CONCAT_LIST_OK={}", list.contains("inpoint 1.000"));
     println!("SELFTEST=OK");
+}
+
+#[cfg(test)]
+mod eta_tests {
+    use super::*;
+
+    /// Rapports ffmpeg en rafale puis en trou : la dérivée instantanée
+    /// explosait, le lissage doit rester proche de la vitesse réelle.
+    #[test]
+    fn eta_resiste_aux_rapports_irreguliers() {
+        let mut t = EtaTracker::new();
+        // (dt en s, df en fraction) : deux rapports collés, un grand trou, etc.
+        let rapports = [
+            (0.02, 0.060),
+            (1.50, 0.020),
+            (0.95, 0.050),
+            (0.03, 0.040),
+            (1.20, 0.030),
+        ];
+        let mut frac = 0.0f64;
+        let mut ecoule = 0.0f64;
+        let mut eta = None;
+        for i in 0..20 {
+            let (dt, df) = rapports[i % rapports.len()];
+            ecoule += dt;
+            frac = (frac + df).min(0.99);
+            eta = t.step(frac, dt);
+        }
+        let eta = eta.expect("ETA disponible après quelques rapports");
+        let vitesse_moyenne = frac / ecoule;
+        let verite = (1.0 - frac) / vitesse_moyenne;
+        let ecart = (eta - verite).abs() / verite;
+        assert!(ecart < 0.30, "ETA {eta:.1}s vs vérité {verite:.1}s");
+    }
+
+    #[test]
+    fn eta_absente_sans_progression() {
+        let mut t = EtaTracker::new();
+        assert!(t.step(0.0, 0.5).is_none());
+        assert!(t.step(0.01, 0.5).is_some());
+    }
+
+    #[test]
+    fn affichage_arrondi() {
+        assert_eq!(quantize_eta(7.4), 7.4);
+        assert_eq!(quantize_eta(43.0), 45.0);
+        assert_eq!(quantize_eta(247.0), 240.0);
+        assert_eq!(quantize_eta(3600.0), 3600.0);
+    }
 }

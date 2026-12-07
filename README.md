@@ -43,10 +43,10 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Paquet `.eopkg` direct (release `v0.3.2`)
+### Paquet `.eopkg` direct (release `v0.3.3`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-0.3.2-2-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-0.3.3-3-1-x86_64.eopkg
 ```
 
 ### Binaire nu
@@ -54,7 +54,7 @@ sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/d
 (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
@@ -118,10 +118,10 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Direct `.eopkg` package (release `v0.3.2`)
+### Direct `.eopkg` package (release `v0.3.3`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-0.3.2-2-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-0.3.3-3-1-x86_64.eopkg
 ```
 
 ### Bare binary
@@ -129,7 +129,7 @@ sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/d
 (no install, needs Qt6 + Multimedia + ffmpeg present):
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.2/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.3/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
