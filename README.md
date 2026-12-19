@@ -19,8 +19,14 @@ Deux fonctions, deux onglets :
   (filtre `trim` + `concat`, précis à la seconde près).
 
 Le **dossier de sortie** est configurable (bouton « Parcourir… ») ; à défaut, la
-sortie est écrite dans le dossier du fichier d'origine, nommée
-`<nom>-compresser.mp4` / `<nom>-decoupe.mp4`.
+sortie est écrite dans le dossier du fichier d'origine. Le **format de sortie**
+est sélectionnable (menu « Format : ») : **Original** par défaut — l'extension du
+fichier source est conservée — ou **MP4, MKV, MOV, AVI ou TS** ; la sortie est
+nommée `<nom>-compresser.<ext>` / `<nom>-decoupe.<ext>`.
+
+Dès qu'une valeur est saisie dans **taille cible**, **résolution** ou **FPS**, la
+case du paramètre se coche automatiquement ; elle reste décochable manuellement
+(tant que le champ n'est pas modifié à nouveau).
 
 **Glisser-déposer** : déposez un fichier vidéo sur la fenêtre pour l'ouvrir.
 Pendant un encodage, la progression affiche le temps écoulé et une estimation
@@ -46,22 +52,22 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Paquet `.eopkg` direct (release `v0.3.5`)
+### Paquet `.eopkg` direct (release `v0.3.6`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor-0.3.5-5-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-6-1-x86_64.eopkg
 ```
 
-### Paquets `.deb` et `.rpm` (release `v0.3.5`)
+### Paquets `.deb` et `.rpm` (release `v0.3.6`)
 
 ```bash
 # Debian / Ubuntu
-curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor_0.3.5-1_amd64.deb
-sudo apt install ./easy-video-compressor_0.3.5-1_amd64.deb
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor_0.3.6-1_amd64.deb
+sudo apt install ./easy-video-compressor_0.3.6-1_amd64.deb
 
 # Fedora / openSUSE
-curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor-0.3.5-1.x86_64.rpm
-sudo dnf install ./easy-video-compressor-0.3.5-1.x86_64.rpm   # ou: sudo zypper install ./easy-video-compressor-0.3.5-1.x86_64.rpm
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-1.x86_64.rpm
+sudo dnf install ./easy-video-compressor-0.3.6-1.x86_64.rpm   # ou: sudo zypper install ./easy-video-compressor-0.3.6-1.x86_64.rpm
 ```
 
 ### Binaire nu
@@ -69,7 +75,7 @@ sudo dnf install ./easy-video-compressor-0.3.5-1.x86_64.rpm   # ou: sudo zypper 
 (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
@@ -110,8 +116,14 @@ Two features, two tabs:
   segments, cleanly re-encoded (`trim` + `concat` filter, frame-accurate).
 
 The **output folder** is configurable (« Browse… » button); by default the output
-is written next to the source file, named `<name>-compresser.mp4` /
-`<name>-decoupe.mp4`.
+is written next to the source file. The **output format** is selectable (« Format: »
+combo): **Original** by default — the source file's extension is kept — or **MP4,
+MKV, MOV, AVI or TS**; the output is named `<name>-compresser.<ext>` /
+`<name>-decoupe.<ext>`.
+
+As soon as a value is typed into **target size**, **resolution** or **FPS**, the
+corresponding checkbox ticks automatically; it can be unticked again manually
+(it only re-ticks if the field is changed afterwards).
 
 **Drag & drop**: drop a video file onto the window to open it. During an
 encode the progress bar shows elapsed time and an estimated time remaining;
@@ -136,22 +148,22 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Direct `.eopkg` package (release `v0.3.5`)
+### Direct `.eopkg` package (release `v0.3.6`)
 
 ```bash
-sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor-0.3.5-5-1-x86_64.eopkg
+sudo eopkg install https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-6-1-x86_64.eopkg
 ```
 
-### `.deb` and `.rpm` packages (release `v0.3.5`)
+### `.deb` and `.rpm` packages (release `v0.3.6`)
 
 ```bash
 # Debian / Ubuntu
-curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor_0.3.5-1_amd64.deb
-sudo apt install ./easy-video-compressor_0.3.5-1_amd64.deb
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor_0.3.6-1_amd64.deb
+sudo apt install ./easy-video-compressor_0.3.6-1_amd64.deb
 
 # Fedora / openSUSE
-curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor-0.3.5-1.x86_64.rpm
-sudo dnf install ./easy-video-compressor-0.3.5-1.x86_64.rpm   # or: sudo zypper install ./easy-video-compressor-0.3.5-1.x86_64.rpm
+curl -LO https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-1.x86_64.rpm
+sudo dnf install ./easy-video-compressor-0.3.6-1.x86_64.rpm   # or: sudo zypper install ./easy-video-compressor-0.3.6-1.x86_64.rpm
 ```
 
 ### Bare binary
@@ -159,7 +171,7 @@ sudo dnf install ./easy-video-compressor-0.3.5-1.x86_64.rpm   # or: sudo zypper 
 (no install, needs Qt6 + Multimedia + ffmpeg present):
 
 ```bash
-curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.5/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://github.com/Julien684/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```

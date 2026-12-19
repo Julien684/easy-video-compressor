@@ -346,6 +346,20 @@ struct AppState {
     cb_res_ptr: RefCell<Option<*mut ffi::QCheckBox>>,
     /// Case « Découpe » de l'onglet Compresser.
     cb_cut_ptr: RefCell<Option<*mut ffi::QCheckBox>>,
+    /// Case « Atteindre une taille de fichier cible » (auto-cochée à la saisie).
+    cb_target_ptr: RefCell<Option<*mut ffi::QCheckBox>>,
+    /// Case « Forcer les images/seconde (FPS) » (auto-cochée à la saisie).
+    cb_fps_ptr: RefCell<Option<*mut ffi::QCheckBox>>,
+    /// Menu déroulant du format de sortie (« Original », « MP4 »…).
+    format_ptr: RefCell<Option<*mut ffi::QComboBox>>,
+    /// Dernières valeurs vues par la pompe pour les champs de saisie.
+    /// Sert à détecter les SAISIS UTILISATEUR (auto-coche des cases) sans
+    /// réagir aux remplissages programmatiques (sonde, préréglages), qui
+    /// resynchronisent ces traceurs via `sync_field_trace`.
+    last_target_text: RefCell<String>,
+    last_res_w_text: RefCell<String>,
+    last_res_h_text: RefCell<String>,
+    last_fps_text: RefCell<String>,
     start_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     end_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     seek_slider_ptr: RefCell<Option<*mut ffi::QSlider>>,
@@ -393,6 +407,13 @@ impl AppState {
             gpu_ptr: RefCell::new(None),
             cb_res_ptr: RefCell::new(None),
             cb_cut_ptr: RefCell::new(None),
+            cb_target_ptr: RefCell::new(None),
+            cb_fps_ptr: RefCell::new(None),
+            format_ptr: RefCell::new(None),
+            last_target_text: RefCell::new(String::new()),
+            last_res_w_text: RefCell::new(String::new()),
+            last_res_h_text: RefCell::new(String::new()),
+            last_fps_text: RefCell::new(String::new()),
             start_ptr: RefCell::new(None),
             end_ptr: RefCell::new(None),
             seek_slider_ptr: RefCell::new(None),
@@ -506,6 +527,50 @@ fn parse_time(s: &str) -> Option<f64> {
     }
 }
 
+/// Extensions de conteneur proposées pour la sortie (compatibles h264+aac).
+/// « Original » n'est pas une extension : c'est l'extension du fichier source.
+const OUT_EXTS: [&str; 5] = ["mp4", "mkv", "mov", "avi", "ts"];
+
+/// Extension du fichier de sortie selon le format choisi dans l'UI.
+///
+/// « Original » (défaut) : conserve l'extension du fichier source ; si elle
+/// est absente ou incompatible avec h264+aac (webm, wmv…), repli sur « mp4 ».
+/// Sinon, l'extension correspond au format choisi (« MP4 » → « mp4 »).
+/// Fonction pure (testable).
+fn output_ext_for(format: &str, input: &str) -> String {
+    if format == "Original" || format.is_empty() {
+        let ext = Path::new(input)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if OUT_EXTS.contains(&ext.as_str()) {
+            ext
+        } else {
+            "mp4".to_string()
+        }
+    } else {
+        format.to_lowercase()
+    }
+}
+
+/// Une saisie de champ valide-t-elle le cochage automatique de la case du
+/// paramètre ? Taille cible : décimal positif (virgule acceptée comme
+/// séparateur). Résolution / FPS : entier positif. Fonction pure (testable).
+fn entry_is_valid(text: &str, integer: bool) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if integer {
+        t.parse::<u32>().map(|v| v > 0).unwrap_or(false)
+    } else {
+        t.replace(',', ".")
+            .parse::<f64>()
+            .map(|v| v > 0.0)
+            .unwrap_or(false)
+    }
+}
+
 /// Chemin du fichier de sortie.
 ///
 /// `out_dir` vide (défaut) → dossier du fichier d'origine ; sinon le dossier
@@ -562,6 +627,69 @@ fn update_height_from_width(state: &Rc<AppState>) {
         unsafe {
             let_cxx_string!(c = h.to_string());
             ffi::QLineEdit_setText(p, &c);
+        }
+        // Écriture programmatique : resynchronise le traceur de la hauteur
+        // pour que la pompe ne l'interprète pas comme une saisie utilisateur.
+        *state.last_res_h_text.borrow_mut() = h.to_string();
+    }
+}
+
+/// Resynchronise les traceurs de champs avec leur contenu actuel après un
+/// remplissage programmatique (sonde, préréglage) : la pompe ne doit pas
+/// interpréter ces écritures comme une saisie utilisateur et cocher les
+/// cases à leur place.
+fn sync_field_trace(state: &Rc<AppState>) {
+    *state.last_target_text.borrow_mut() = unsafe { read_line(*state.target_edit_ptr.borrow()) };
+    *state.last_res_w_text.borrow_mut() = unsafe { read_line(*state.res_w_ptr.borrow()) };
+    *state.last_res_h_text.borrow_mut() = unsafe { read_line(*state.res_h_ptr.borrow()) };
+    *state.last_fps_text.borrow_mut() = unsafe { read_line(*state.fps_ptr.borrow()) };
+}
+
+/// Coche automatiquement la case du paramètre quand une valeur valide est
+/// saisie dans son champ (taille cible, résolution, FPS).
+///
+/// Déclenché uniquement au CHANGEMENT de la valeur (comparaison avec la
+/// dernière vue par la pompe) : une case décochée manuellement reste décochée
+/// tant que le champ n'est pas modifié à nouveau. Les remplissages
+/// programmatiques resynchronisent les traceurs via `sync_field_trace` pour
+/// ne pas déclencher de coche parasite.
+fn auto_check_options(state: &Rc<AppState>) {
+    // Taille cible → case « Atteindre une taille de fichier cible ».
+    let t = unsafe { read_line(*state.target_edit_ptr.borrow()) };
+    if t != *state.last_target_text.borrow() {
+        *state.last_target_text.borrow_mut() = t.clone();
+        if entry_is_valid(&t, false) {
+            if let Some(p) = *state.cb_target_ptr.borrow() {
+                unsafe {
+                    ffi::QCheckBox_setChecked(p, true);
+                }
+            }
+        }
+    }
+    // Résolution (largeur ou hauteur) → case « Forcer la résolution ».
+    let w = unsafe { read_line(*state.res_w_ptr.borrow()) };
+    let h = unsafe { read_line(*state.res_h_ptr.borrow()) };
+    let w_changed = w != *state.last_res_w_text.borrow();
+    let h_changed = h != *state.last_res_h_text.borrow();
+    if (w_changed && entry_is_valid(&w, true)) || (h_changed && entry_is_valid(&h, true)) {
+        if let Some(p) = *state.cb_res_ptr.borrow() {
+            unsafe {
+                ffi::QCheckBox_setChecked(p, true);
+            }
+        }
+    }
+    *state.last_res_w_text.borrow_mut() = w;
+    *state.last_res_h_text.borrow_mut() = h;
+    // FPS → case « Forcer les FPS ».
+    let f = unsafe { read_line(*state.fps_ptr.borrow()) };
+    if f != *state.last_fps_text.borrow() {
+        *state.last_fps_text.borrow_mut() = f.clone();
+        if entry_is_valid(&f, true) {
+            if let Some(p) = *state.cb_fps_ptr.borrow() {
+                unsafe {
+                    ffi::QCheckBox_setChecked(p, true);
+                }
+            }
         }
     }
 }
@@ -942,6 +1070,15 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     out_row.add(out_label);
     out_row.add(out_edit);
     out_row.add(btn_out);
+    // Format de sortie : « Original » (défaut) conserve l'extension du fichier
+    // source ; les autres choix imposent le conteneur (h264+aac compatible).
+    let fmt_label = Label::new("Format :").build();
+    let fmt_combo = ComboBox::new()
+        .items(&["Original", "MP4", "MKV", "MOV", "AVI", "TS"])
+        .build();
+    *state.format_ptr.borrow_mut() = Some(fmt_combo.widget_ptr() as *mut ffi::QComboBox);
+    out_row.add(fmt_label);
+    out_row.add(fmt_combo);
     out_row.add_spacer(Spacer::horizontal_expanding());
     root.add(out_row_w);
 
@@ -967,6 +1104,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
             }
         })
         .build();
+    *state.cb_target_ptr.borrow_mut() = Some(cb_target.widget_ptr() as *mut ffi::QCheckBox);
     let target_row_w = row_container();
     let mut target_row = HBoxLayout::with_parent(&target_row_w);
     target_row.set_spacing(6);
@@ -1053,6 +1191,8 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                         ffi::QCheckBox_setChecked(p, true);
                     }
                 }
+                // Remplissage programmatique : resynchronise les traceurs.
+                sync_field_trace(&st);
                 st.set_status_owned(format!("Préréglage {}×{} appliqué.", w, h));
             }
         })
@@ -1121,6 +1261,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
             }
         })
         .build();
+    *state.cb_fps_ptr.borrow_mut() = Some(cb_fps.widget_ptr() as *mut ffi::QCheckBox);
     let fps_row_w = row_container();
     let mut fps_row = HBoxLayout::with_parent(&fps_row_w);
     fps_row.set_spacing(6);
@@ -1266,6 +1407,15 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     )
                 };
                 let input = st.input_path.borrow().clone();
+                // Format de sortie : « Original » (défaut) → extension de la
+                // source ; sinon le conteneur choisi (MP4, MKV…).
+                let fmt = unsafe {
+                    match *st.format_ptr.borrow() {
+                        Some(p) => ffi::QComboBox_currentText(p),
+                        None => "Original".to_string(),
+                    }
+                };
+                let out_ext = output_ext_for(&fmt, &input);
                 let unit = unsafe {
                     match *st.target_unit_ptr.borrow() {
                         Some(p) => ffi::QComboBox_currentText(p),
@@ -1280,7 +1430,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     None => String::new(),
                 };
                 let p = EncodeParams {
-                    output: output_path_for(&input, &out_dir_s, "compresser", "mp4"),
+                    output: output_path_for(&input, &out_dir_s, "compresser", &out_ext),
                     input,
                     target_mb,
                     target_text,
@@ -1591,8 +1741,17 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     )
                 };
                 let input = st.input_path.borrow().clone();
+                // Format de sortie : « Original » (défaut) → extension de la
+                // source ; sinon le conteneur choisi (MP4, MKV…).
+                let fmt = unsafe {
+                    match *st.format_ptr.borrow() {
+                        Some(p) => ffi::QComboBox_currentText(p),
+                        None => "Original".to_string(),
+                    }
+                };
+                let out_ext = output_ext_for(&fmt, &input);
                 let p = CutParams {
-                    output: output_path_for(&input, &out_dir_s, "decoupe", "mp4"),
+                    output: output_path_for(&input, &out_dir_s, "decoupe", &out_ext),
                     input,
                     segments: segs,
                     use_res: *st.use_res.borrow(),
@@ -1750,6 +1909,10 @@ fn pump(state: &Rc<AppState>) {
                         ffi::QLineEdit_setText(p, &c);
                     }
                 }
+                // Remplissage programmatique (dimensions/FPS source) :
+                // resynchronise les traceurs pour ne pas cocher les cases
+                // « Forcer la résolution / les FPS » à l'ouverture du fichier.
+                sync_field_trace(state);
                 state.set_status_owned(format!(
                     "Vidéo : {}×{} — {} FPS — {} — {}",
                     probe.width,
@@ -1780,6 +1943,12 @@ fn pump(state: &Rc<AppState>) {
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
     }
+
+    // Auto-coche des cases « taille cible / résolution / FPS » quand une
+    // valeur valide vient d'être saisie (polling, comme la hauteur dynamique).
+    // Déclenché au changement seulement : une case décochée manuellement
+    // reste décochée tant que le champ ne change pas.
+    auto_check_options(state);
 
     // Hauteur dynamique : quand « Conserver le ratio » est actif, la hauteur
     // suit la largeur saisie (qtrs n'expose pas de signal textChanged sur
@@ -2015,6 +2184,54 @@ mod eta_tests {
         // Affichage: entier sans décimales, sinon deux chiffres.
         assert_eq!(format_quantity(700.0), "700");
         assert_eq!(format_quantity(1.5), "1.50");
+    }
+}
+
+#[cfg(test)]
+mod format_et_autoche_tests {
+    use super::*;
+
+    #[test]
+    fn format_original_conserve_l_extension_source() {
+        assert_eq!(output_ext_for("Original", "/tmp/clip.mkv"), "mkv");
+        assert_eq!(output_ext_for("Original", "/tmp/clip.MP4"), "mp4");
+        assert_eq!(output_ext_for("Original", "/tmp/clip.avi"), "avi");
+        assert_eq!(output_ext_for("Original", "/tmp/clip.ts"), "ts");
+        assert_eq!(output_ext_for("Original", "/tmp/clip.mov"), "mov");
+    }
+
+    #[test]
+    fn format_original_replie_mp4_si_absent_ou_incompatible() {
+        // Extension absente.
+        assert_eq!(output_ext_for("Original", "/tmp/clip"), "mp4");
+        // Conteneurs incompatibles avec h264+aac (webm, wmv…) → mp4.
+        assert_eq!(output_ext_for("Original", "/tmp/clip.webm"), "mp4");
+        assert_eq!(output_ext_for("Original", "/tmp/clip.wmv"), "mp4");
+    }
+
+    #[test]
+    fn format_choisi_impose_son_extension() {
+        assert_eq!(output_ext_for("MP4", "/tmp/clip.mkv"), "mp4");
+        assert_eq!(output_ext_for("MKV", "/tmp/clip.mp4"), "mkv");
+        assert_eq!(output_ext_for("MOV", "/x"), "mov");
+    }
+
+    #[test]
+    fn saisie_valide_pour_auto_coche() {
+        // Taille cible : décimal, virgule acceptée, positif uniquement.
+        assert!(entry_is_valid("500", false));
+        assert!(entry_is_valid("1,5", false));
+        assert!(entry_is_valid(" 2.5 ", false));
+        assert!(!entry_is_valid("", false));
+        assert!(!entry_is_valid("abc", false));
+        assert!(!entry_is_valid("0", false));
+        assert!(!entry_is_valid("-3", false));
+        // Résolution / FPS : entiers positifs uniquement.
+        assert!(entry_is_valid("1280", true));
+        assert!(entry_is_valid("30", true));
+        assert!(!entry_is_valid("12.5", true));
+        assert!(!entry_is_valid("0", true));
+        assert!(!entry_is_valid("", true));
     }
 }
 
