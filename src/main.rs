@@ -21,7 +21,8 @@ use cxx::let_cxx_string;
 use qtbridge::qtbridge::{
     embed_video_widget, install_close_guard, install_drop_filter, player_create, player_duration,
     player_is_playing, player_open, player_pause, player_play, player_position, player_seek,
-    player_set_volume, player_stop, video_widget_create,
+    player_set_volume, player_stop, segment_bar_create, segment_bar_set, segment_bar_set_position,
+    video_widget_create,
 };
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
@@ -316,6 +317,11 @@ struct AppState {
     /// Dernier état « en lecture » connu (pour ne retenter le texte du
     /// bouton que quand le state change).
     last_playing: RefCell<bool>,
+    /// Barre des segments à conserver (poignée C++ opaque, 0 = absente).
+    seg_bar_ptr: RefCell<usize>,
+    /// Signature des segments + durée déjà envoyés à la barre (évite les
+    /// redessins inutiles à chaque pompage).
+    seg_bar_sig: RefCell<String>,
     // --- Partagé avec le worker (Send) ---
     busy: Arc<Mutex<bool>>,
     cancel: Arc<Mutex<bool>>,
@@ -386,6 +392,8 @@ impl AppState {
             player_dur_ms: RefCell::new(0),
             slider_sync: RefCell::new(false),
             last_playing: RefCell::new(false),
+            seg_bar_ptr: RefCell::new(0),
+            seg_bar_sig: RefCell::new(String::new()),
             busy: Arc::new(Mutex::new(false)),
             cancel: Arc::new(Mutex::new(false)),
             tx,
@@ -527,14 +535,15 @@ fn parse_time(s: &str) -> Option<f64> {
     }
 }
 
-/// Extensions de conteneur proposées pour la sortie (compatibles h264+aac).
-/// « Original » n'est pas une extension : c'est l'extension du fichier source.
-const OUT_EXTS: [&str; 5] = ["mp4", "mkv", "mov", "avi", "ts"];
+/// Extensions de conteneur proposées pour la sortie. « Original » n'est pas
+/// une extension : c'est l'extension du fichier source. webm impose VP9+Opus
+/// (encodage logiciel, cf. build_encode_cmd_with_bitrate).
+const OUT_EXTS: [&str; 6] = ["mp4", "mkv", "mov", "avi", "ts", "webm"];
 
 /// Extension du fichier de sortie selon le format choisi dans l'UI.
 ///
 /// « Original » (défaut) : conserve l'extension du fichier source ; si elle
-/// est absente ou incompatible avec h264+aac (webm, wmv…), repli sur « mp4 ».
+/// est absente ou inconnue (wmv, flv…), repli sur « mp4 ».
 /// Sinon, l'extension correspond au format choisi (« MP4 » → « mp4 »).
 /// Fonction pure (testable).
 fn output_ext_for(format: &str, input: &str) -> String {
@@ -845,6 +854,221 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
 // Worker : découpe (onglet Couper)
 // ============================================================
 
+/// Découpe SANS réencodage (`-c copy`) : renvoie `Some(msg)` quand l'opération
+/// a abouti (ou a été annulée — sans repli), `None` quand le mode lossless ne
+/// s'applique pas ou a échoué ; l'appelant retombe alors sur le ré-encodage.
+///
+/// S'applique uniquement quand aucune conversion n'est demandée (pas de
+/// résolution ni de FPS imposés) et que les codecs de la source tiennent dans
+/// le conteneur de sortie. Segment unique : `-ss/-t` sur l'entrée. Plusieurs
+/// segments : un fichier intermédiaire par segment, puis assemblage via le
+/// démuxeur concat (`-c copy`) — le concat demuxer avec `inpoint`/`outpoint`
+/// étant imprécis (cf. build_cut_filter).
+fn try_lossless_cut(
+    p: &CutParams,
+    tx: &Sender<WorkerMsg>,
+    busy: &Arc<Mutex<bool>>,
+    cancel: &Arc<Mutex<bool>>,
+) -> Option<WorkerMsg> {
+    let _ = busy;
+    // Aucune conversion demandée → la copie des flux est possible.
+    if p.use_res || p.use_fps {
+        return None;
+    }
+    let ext = Path::new(&p.output)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let probe = match Probe::probe(&p.input) {
+        Some(pr) => pr,
+        None => return None,
+    };
+    let has_audio = !probe.audio_codec.is_empty();
+    // Codecs incompatibles avec le conteneur de sortie (ex. h264 → webm) :
+    // pas de `-c copy`, l'appelant ré-encodera.
+    if !ffmpeg::video_codec_fits(&probe.video_codec, &ext) {
+        return None;
+    }
+    if has_audio && !ffmpeg::audio_codec_fits(&probe.audio_codec, &ext) {
+        return None;
+    }
+    let segs: Vec<Segment> = {
+        let mut v = p.segments.clone();
+        v.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        v.retain(|s| s.duration() > 0.0);
+        v
+    };
+    if segs.is_empty() {
+        return None;
+    }
+    let total: f64 = segs.iter().map(|s| s.duration()).sum();
+    if total <= 0.0 {
+        return None;
+    }
+
+    // Exécution d'un ffmpeg `-c copy` : progression + annulation.
+    let run_copy = |args: &[&str], base: f64, span: f64| -> Result<(), String> {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]);
+        cmd.args(args);
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Impossible de lancer ffmpeg : {e}"))?;
+        if let Some(stdout) = child.stdout.take() {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                if *cancel.lock().unwrap() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Annulé par l'utilisateur.".to_string());
+                }
+                let Ok(l) = line else { break };
+                if let Some(v) = l.strip_prefix("out_time_us=") {
+                    if let Ok(us) = v.parse::<f64>() {
+                        let frac = (us / 1_000_000.0 / total.max(0.001)).clamp(0.0, 0.99);
+                        let _ = tx.send(WorkerMsg::Progress(
+                            base + span * frac,
+                            format!("Découpe sans réencodage… {:.0}%", (base + span * frac) * 100.0),
+                        ));
+                    }
+                }
+            }
+        }
+        match child.wait() {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err("Échec de la copie des flux (ffmpeg).".to_string()),
+            Err(e) => Err(format!("Impossible de lancer ffmpeg : {e}")),
+        }
+    };
+
+    let out_s = p.output.clone();
+    let in_s = p.input.clone();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir();
+
+    // Arguments de copie d'un segment : `-ss` avant `-i` (recherche rapide à
+    // la keyframe la plus proche), flux vidéo + audio uniquement (les
+    // sous-titres/pistes de données cassent certains conteneurs).
+    let seg_args = |seg: &Segment, out: &str| -> Vec<String> {
+        vec![
+            "-ss".to_string(),
+            format!("{:.3}", seg.start),
+            "-i".to_string(),
+            in_s.clone(),
+            "-t".to_string(),
+            format!("{:.3}", seg.duration()),
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "0:a:0?".to_string(),
+            "-c".to_string(),
+            "copy".to_string(),
+            "-avoid_negative_ts".to_string(),
+            "make_zero".to_string(),
+            out.to_string(),
+        ]
+    };
+
+    let result = if segs.len() == 1 {
+        let args = seg_args(&segs[0], &out_s);
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_copy(&refs, 0.0, 0.9)
+    } else {
+        // Un fichier intermédiaire par segment, puis assemblage concat.
+        let mut tmps: Vec<std::path::PathBuf> = Vec::new();
+        let mut ok = true;
+        let n = segs.len() as f64;
+        for (i, seg) in segs.iter().enumerate() {
+            let tmp = tmp_dir.join(format!("evc_lossless_{stamp}_{i}.{ext}"));
+            let args = seg_args(seg, &tmp.to_string_lossy());
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let base = (i as f64) / n * 0.85;
+            let span = 0.85 / n;
+            if let Err(e) = run_copy(&refs, base, span) {
+                tmps.push(tmp);
+                // Annulation : remonter sans repli sur le ré-encodage.
+                if e.contains("Annulé") {
+                    for t in &tmps {
+                        let _ = std::fs::remove_file(t);
+                    }
+                    return Some(WorkerMsg::Done(false, e));
+                }
+                ok = false;
+                break;
+            }
+            tmps.push(tmp);
+        }
+        if !ok {
+            for t in &tmps {
+                let _ = std::fs::remove_file(t);
+            }
+            return None;
+        }
+        // Liste du démuxeur concat (chemins absolus, apostrophes échappées).
+        let list_path = tmp_dir.join(format!("evc_lossless_{stamp}.txt"));
+        let mut list = String::new();
+        for t in &tmps {
+            list.push_str(&format!("file '{}'\n", t.to_string_lossy().replace('\'', r"'\''")));
+        }
+        if std::fs::write(&list_path, list).is_err() {
+            for t in &tmps {
+                let _ = std::fs::remove_file(t);
+            }
+            return None;
+        }
+        let args: Vec<String> = vec![
+            "-f".into(),
+            "concat".into(),
+            "-safe".into(),
+            "0".into(),
+            "-i".into(),
+            list_path.to_string_lossy().to_string(),
+            "-c".into(),
+            "copy".into(),
+            "-avoid_negative_ts".into(),
+            "make_zero".into(),
+            out_s.clone(),
+        ];
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let r = run_copy(&refs, 0.85, 0.14);
+        for t in &tmps {
+            let _ = std::fs::remove_file(t);
+        }
+        let _ = std::fs::remove_file(&list_path);
+        r
+    };
+
+    match result {
+        Ok(()) => {
+            // Vérification : la sortie doit exister et se sonder (un ffmpeg
+            // qui « réussit » peut produire un fichier illisible).
+            match Probe::probe(&out_s) {
+                Some(_) => Some(WorkerMsg::Done(
+                    true,
+                    format!("Fichier créé : {out_s} (découpe sans réencodage)"),
+                )),
+                None => {
+                    let _ = std::fs::remove_file(&out_s);
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            if e.contains("Annulé") {
+                Some(WorkerMsg::Done(false, e))
+            } else {
+                let _ = std::fs::remove_file(&out_s);
+                None
+            }
+        }
+    }
+}
+
 fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: Arc<Mutex<bool>>) {
     std::thread::spawn(move || {
         *busy.lock().unwrap() = true;
@@ -853,6 +1077,15 @@ fn run_cut(p: CutParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, cancel: 
         if p.segments.is_empty() {
             *busy.lock().unwrap() = false;
             let _ = tx.send(WorkerMsg::Done(false, "Aucun segment à conserver. Ajoutez au moins un passage.".to_string()));
+            return;
+        }
+
+        // Découpe lossless (sans réencodage) : dès que les codecs de la
+        // source tiennent dans le conteneur de sortie et qu'aucune conversion
+        // n'est demandée. En cas d'échec, repli sur le ré-encodage ci-dessous.
+        if let Some(msg) = try_lossless_cut(&p, &tx, &busy, &cancel) {
+            *busy.lock().unwrap() = false;
+            let _ = tx.send(msg);
             return;
         }
 
@@ -978,6 +1211,75 @@ fn row_container() -> Widget {
     Widget::new().build()
 }
 
+/// Bouton de navigation entre les marqueurs de segments (début/fin,
+/// précédent/suivant) pour l'onglet Couper. L'infobulle passe par la FFI :
+/// qtrs n'expose `set_tooltip` que sur `Widget`, pas sur `PushButton`.
+fn make_nav_button(state: &Rc<AppState>, label: &str, tip: &str, dir: i32, which: u8) -> PushButton {
+    let st = Rc::downgrade(state);
+    let btn = PushButton::new(label)
+        .on_clicked(move || {
+            let Some(st) = st.upgrade() else { return };
+            jump_to_marker(&st, dir, which);
+        })
+        .build();
+    unsafe {
+        let_cxx_string!(c = tip);
+        ffi::QWidget_setToolTip(btn.widget_ptr(), &c);
+    }
+    btn
+}
+
+/// Saute le lecteur au marqueur (début si `which == 0`, fin sinon)
+/// précédent (`dir == -1`) ou suivant (`dir == 1`), en bouclant au-delà des
+/// bornes. Les marqueurs viennent des « Passages à conserver » de l'onglet
+/// Couper ; tolérance de 50 ms pour ignorer un marqueur déjà atteint.
+fn jump_to_marker(state: &Rc<AppState>, dir: i32, which: u8) {
+    let h = *state.player.borrow();
+    if h == 0 {
+        state.set_status("Lecteur indisponible.");
+        return;
+    }
+    let segs = state.cut_segments.borrow().clone();
+    if segs.is_empty() {
+        state.set_status("Aucun passage à conserver.");
+        return;
+    }
+    let pos = player_position(h);
+    let mut marks: Vec<i64> = segs
+        .iter()
+        .map(|s| {
+            if which == 0 {
+                (s.start * 1000.0) as i64
+            } else {
+                (s.end * 1000.0) as i64
+            }
+        })
+        .collect();
+    marks.sort_unstable();
+    marks.dedup();
+    let target = if dir > 0 {
+        marks
+            .iter()
+            .find(|&&m| m > pos + 50)
+            .copied()
+            .or_else(|| marks.first().copied())
+    } else {
+        marks
+            .iter()
+            .rev()
+            .find(|&&m| m < pos - 50)
+            .copied()
+            .or_else(|| marks.last().copied())
+    };
+    match target {
+        Some(ms) => {
+            player_seek(h, ms);
+            state.set_status(if which == 0 { "Début de segment." } else { "Fin de segment." });
+        }
+        None => state.set_status("Aucun marqueur."),
+    }
+}
+
 fn build_ui(state: Rc<AppState>) -> Widget {
     let mut window = Widget::new()
         .title("Easy Video Compressor — ré-encodage & découpe")
@@ -1074,7 +1376,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     // source ; les autres choix imposent le conteneur (h264+aac compatible).
     let fmt_label = Label::new("Format :").build();
     let fmt_combo = ComboBox::new()
-        .items(&["Original", "MP4", "MKV", "MOV", "AVI", "TS"])
+        .items(&["Original", "MP4", "MKV", "MOV", "AVI", "TS", "WebM"])
         .build();
     *state.format_ptr.borrow_mut() = Some(fmt_combo.widget_ptr() as *mut ffi::QComboBox);
     out_row.add(fmt_label);
@@ -1494,6 +1796,13 @@ fn build_ui(state: Rc<AppState>) -> Widget {
 
     gp.add(video_container);
 
+    // Barre des segments à conserver : bandeau vert au-dessus du slider de
+    // position (widget C++ via le bridge — qtrs ne sait pas dessiner).
+    let seg_bar_w = Widget::new().build();
+    let seg_bar = segment_bar_create(seg_bar_w.widget_ptr() as usize);
+    *state.seg_bar_ptr.borrow_mut() = seg_bar;
+    gp.add(seg_bar_w);
+
     // Rangée de contrôles : lecture/pause, stop, slider de position, temps.
     let ctrl_row_w = row_container();
     let mut ctrl_row = HBoxLayout::with_parent(&ctrl_row_w);
@@ -1564,6 +1873,24 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     ctrl_row.add(time_label);
     ctrl_row.add_spacer(Spacer::horizontal_expanding());
     gp.add(ctrl_row_w);
+
+    // Flèches de navigation : sauter au début / à la fin du segment
+    // précédent ou suivant (marqueurs des « Passages à conserver »).
+    let nav_row_w = row_container();
+    let mut nav_row = HBoxLayout::with_parent(&nav_row_w);
+    nav_row.set_spacing(6);
+    nav_row.add(make_nav_button(
+        &state,
+        "⏮ Début préc.",
+        "Aller au début du segment précédent",
+        -1,
+        0,
+    ));
+    nav_row.add(make_nav_button(&state, "Début suiv. ⏭", "Aller au début du segment suivant", 1, 0));
+    nav_row.add(make_nav_button(&state, "⏮ Fin préc.", "Aller à la fin du segment précédent", -1, 1));
+    nav_row.add(make_nav_button(&state, "Fin suiv. ⏭", "Aller à la fin du segment suivant", 1, 1));
+    nav_row.add_spacer(Spacer::horizontal_expanding());
+    gp.add(nav_row_w);
 
     // Rangée volume.
     let vol_row_w = row_container();
@@ -1870,6 +2197,30 @@ fn pump(state: &Rc<AppState>) {
                 *state.slider_sync.borrow_mut() = true;
                 unsafe { ffi::QSlider_setValue(ptr, (pos * 1000 / dur) as i32); }
                 *state.slider_sync.borrow_mut() = false;
+            }
+            // Barre des segments à conserver : segments + durée (redessin
+            // seulement si changement) + marqueur de position de lecture.
+            let bar = *state.seg_bar_ptr.borrow();
+            if bar != 0 {
+                let sig = {
+                    let segs = state.cut_segments.borrow();
+                    let mut s = format!("{dur}|{}", segs.len());
+                    for seg in segs.iter() {
+                        s.push_str(&format!("|{:.1}|{:.1}", seg.start, seg.end));
+                    }
+                    s
+                };
+                if sig != *state.seg_bar_sig.borrow() {
+                    let bounds: Vec<f64> = state
+                        .cut_segments
+                        .borrow()
+                        .iter()
+                        .flat_map(|s| [s.start * 1000.0, s.end * 1000.0])
+                        .collect();
+                    segment_bar_set(bar, &bounds, dur as f64);
+                    *state.seg_bar_sig.borrow_mut() = sig;
+                }
+                segment_bar_set_position(bar, pos as f64);
             }
         }
         let playing = player_is_playing(player_h) == 1;
@@ -2198,15 +2549,22 @@ mod format_et_autoche_tests {
         assert_eq!(output_ext_for("Original", "/tmp/clip.avi"), "avi");
         assert_eq!(output_ext_for("Original", "/tmp/clip.ts"), "ts");
         assert_eq!(output_ext_for("Original", "/tmp/clip.mov"), "mov");
+        // WebM est désormais un format de sortie géré (VP9+Opus).
+        assert_eq!(output_ext_for("Original", "/tmp/clip.webm"), "webm");
     }
 
     #[test]
-    fn format_original_replie_mp4_si_absent_ou_incompatible() {
+    fn format_original_replie_mp4_si_absent_ou_inconnu() {
         // Extension absente.
         assert_eq!(output_ext_for("Original", "/tmp/clip"), "mp4");
-        // Conteneurs incompatibles avec h264+aac (webm, wmv…) → mp4.
-        assert_eq!(output_ext_for("Original", "/tmp/clip.webm"), "mp4");
+        // Conteneurs inconnus (wmv…) → mp4.
         assert_eq!(output_ext_for("Original", "/tmp/clip.wmv"), "mp4");
+    }
+
+    #[test]
+    fn format_webm_impose_webm() {
+        assert_eq!(output_ext_for("WebM", "/tmp/clip.mkv"), "webm");
+        assert_eq!(output_ext_for("WebM", "/x"), "webm");
     }
 
     #[test]
@@ -2240,6 +2598,8 @@ mod cut_encode_tests {
     use super::*;
 
     /// Génère une vidéo de test (visuel + son) via ffmpeg. true si succès.
+    /// GOP d'une seconde (`-g 25`) : keyframes fréquentes, nécessaires aux
+    /// coupes lossless (`-c copy` ne coupe que sur keyframe).
     fn generate_test_video(path: &str) -> bool {
         Command::new("ffmpeg")
             .args([
@@ -2247,7 +2607,7 @@ mod cut_encode_tests {
                 "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=25",
                 "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
-                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
                 "-c:a", "aac",
                 "-shortest",
                 path,
@@ -2333,6 +2693,66 @@ mod cut_encode_tests {
         );
         // Régression : la piste audio doit être conservée.
         assert!(!probe.audio_codec.is_empty(), "piste audio perdue dans la sortie");
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// E2E : découpe lossless (2 passages, mp4 → mp4, codecs copiés).
+    /// Vérifie que le worker a bien pris le chemin `-c copy` (message dédié),
+    /// que la durée ≈ somme des segments et que les codecs sont inchangés
+    /// (aucun ré-encodage). Ignéré si ffmpeg est absent.
+    #[test]
+    fn cut_lossless_e2e_sans_reencodage() {
+        let (ff, _) = ffmpeg::tools_available();
+        if !ff {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let src = dir.join("evc_lossless_src.mp4");
+        let out = dir.join("evc_lossless_out.mp4");
+        let src_s = src.to_string_lossy().to_string();
+        let out_s = out.to_string_lossy().to_string();
+        assert!(generate_test_video(&src_s), "génération de la vidéo de test échouée");
+        let _ = std::fs::remove_file(&out);
+
+        let (tx, rx) = channel::<WorkerMsg>();
+        let busy = Arc::new(Mutex::new(false));
+        let cancel = Arc::new(Mutex::new(false));
+        let p = CutParams {
+            input: src_s.clone(),
+            output: out_s.clone(),
+            segments: vec![
+                Segment { start: 1.0, end: 3.0 },
+                Segment { start: 4.0, end: 5.5 },
+            ],
+            use_res: false,
+            use_fps: false,
+            res_w: None,
+            res_h: None,
+            fps: None,
+            keep_ratio: true,
+            audio_kbps: 128,
+            gpu: "CPU (libx264)".to_string(),
+        };
+        run_cut(p, tx, busy.clone(), cancel);
+        let (ok, msg) =
+            wait_done(&rx, Duration::from_secs(180)).expect("aucun WorkerMsg::Done reçu");
+        assert!(ok, "échec inattendu : {}", msg);
+        // Le chemin lossless doit avoir été choisi (message dédié).
+        assert!(msg.contains("sans réencodage"), "message inattendu : {}", msg);
+        assert!(out.exists(), "fichier de sortie absent");
+
+        let probe = Probe::probe(&out_s).expect("sonde de la sortie");
+        // Durée ≈ 2 + 1.5 = 3.5 s (marge keyframes/audio).
+        assert!(
+            (probe.duration_s - 3.5).abs() < 0.8,
+            "durée inattendue : {} s",
+            probe.duration_s
+        );
+        // Codecs copiés à l'identique (aucun ré-encodage).
+        assert_eq!(probe.video_codec, "h264");
+        assert_eq!(probe.audio_codec, "aac");
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);

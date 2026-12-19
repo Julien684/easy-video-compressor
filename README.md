@@ -14,14 +14,21 @@ Deux fonctions, deux onglets :
   conservée (découpe et encodage en une seule passe, audio inclus).
 - **Couper** — **lecteur vidéo embarqué** (lecture/pause/stop, slider de position,
   timecode, volume) avec des boutons **⏱ Début / ⏱ Fin** pour borner une scène
-  depuis la position du lecteur. Ajoutez les passages à conserver, puis découpez :
-  le fichier de sortie ne contient que les passages retenus, ré-encodés proprement
-  (filtre `trim` + `concat`, précis à la seconde près).
+  depuis la position du lecteur. Une **barre verte au-dessus du slider de
+  position** montre d'un coup d'œil les parties à conserver, et des **flèches
+  ⏮/⏭** permettent de passer au début ou à la fin du segment précédent ou
+  suivant. Ajoutez les passages à conserver, puis découpez : le fichier de sortie
+  ne contient que les passages retenus. **Si possible, la découpe est lossless**
+  (copie des flux `-c copy`, sans réencodage — dès qu'aucune conversion n'est
+  demandée et que les codecs de la source tiennent dans le conteneur de sortie) ;
+  sinon les segments sont ré-encodés proprement (`trim` + `concat`, précis à la
+  seconde près).
 
 Le **dossier de sortie** est configurable (bouton « Parcourir… ») ; à défaut, la
 sortie est écrite dans le dossier du fichier d'origine. Le **format de sortie**
 est sélectionnable (menu « Format : ») : **Original** par défaut — l'extension du
-fichier source est conservée — ou **MP4, MKV, MOV, AVI ou TS** ; la sortie est
+fichier source est conservée — ou **MP4, MKV, MOV, AVI, TS ou WebM** (WebM impose
+l'encodage logiciel VP9 + Opus) ; la sortie est
 nommée `<nom>-compresser.<ext>` / `<nom>-decoupe.<ext>`.
 
 Dès qu'une valeur est saisie dans **taille cible**, **résolution** ou **FPS**, la
@@ -52,22 +59,22 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Paquet `.eopkg` direct (release `v0.3.6`)
+### Paquet `.eopkg` direct (release `v0.3.7`)
 
 ```bash
-sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-6-1-x86_64.eopkg
+sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor-0.3.7-7-1-x86_64.eopkg
 ```
 
-### Paquets `.deb` et `.rpm` (release `v0.3.6`)
+### Paquets `.deb` et `.rpm` (release `v0.3.7`)
 
 ```bash
 # Debian / Ubuntu
-curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor_0.3.6-1_amd64.deb
-sudo apt install ./easy-video-compressor_0.3.6-1_amd64.deb
+curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor_0.3.7-1_amd64.deb
+sudo apt install ./easy-video-compressor_0.3.7-1_amd64.deb
 
 # Fedora / openSUSE
-curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-1.x86_64.rpm
-sudo dnf install ./easy-video-compressor-0.3.6-1.x86_64.rpm   # ou: sudo zypper install ./easy-video-compressor-0.3.6-1.x86_64.rpm
+curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor-0.3.7-1.x86_64.rpm
+sudo dnf install ./easy-video-compressor-0.3.7-1.x86_64.rpm   # ou: sudo zypper install ./easy-video-compressor-0.3.7-1.x86_64.rpm
 ```
 
 ### Binaire nu
@@ -75,7 +82,7 @@ sudo dnf install ./easy-video-compressor-0.3.6-1.x86_64.rpm   # ou: sudo zypper 
 (sans installation, dépend de Qt6 + Multimedia + ffmpeg présents) :
 
 ```bash
-curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```
@@ -112,14 +119,19 @@ Two features, two tabs:
   pass, audio included).
 - **Cut** — **embedded video player** (play/pause/stop, seek slider, timecode,
   volume) with **⏱ Start / ⏱ End** mark buttons to bound a scene from the player
-  position. Add the segments to keep, then cut: the output contains only the kept
-  segments, cleanly re-encoded (`trim` + `concat` filter, frame-accurate).
+  position. A **green bar above the seek slider** shows the kept parts at a
+  glance, and **⏮/⏭ arrows** jump to the previous/next segment start or end. Add
+  the segments to keep, then cut: the output contains only the kept segments.
+  **When possible the cut is lossless** (stream copy `-c copy`, no re-encode —
+  whenever no conversion is requested and the source codecs fit the output
+  container); otherwise segments are cleanly re-encoded (`trim` + `concat`
+  filter, frame-accurate).
 
 The **output folder** is configurable (« Browse… » button); by default the output
 is written next to the source file. The **output format** is selectable (« Format: »
 combo): **Original** by default — the source file's extension is kept — or **MP4,
-MKV, MOV, AVI or TS**; the output is named `<name>-compresser.<ext>` /
-`<name>-decoupe.<ext>`.
+MKV, MOV, AVI, TS or WebM** (WebM forces software VP9 + Opus encoding); the output
+is named `<name>-compresser.<ext>` / `<name>-decoupe.<ext>`.
 
 As soon as a value is typed into **target size**, **resolution** or **FPS**, the
 corresponding checkbox ticks automatically; it can be unticked again manually
@@ -148,22 +160,22 @@ sudo eopkg update-repo
 sudo eopkg install easy-video-compressor
 ```
 
-### Direct `.eopkg` package (release `v0.3.6`)
+### Direct `.eopkg` package (release `v0.3.7`)
 
 ```bash
-sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-6-1-x86_64.eopkg
+sudo eopkg install https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor-0.3.7-7-1-x86_64.eopkg
 ```
 
-### `.deb` and `.rpm` packages (release `v0.3.6`)
+### `.deb` and `.rpm` packages (release `v0.3.7`)
 
 ```bash
 # Debian / Ubuntu
-curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor_0.3.6-1_amd64.deb
-sudo apt install ./easy-video-compressor_0.3.6-1_amd64.deb
+curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor_0.3.7-1_amd64.deb
+sudo apt install ./easy-video-compressor_0.3.7-1_amd64.deb
 
 # Fedora / openSUSE
-curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-0.3.6-1.x86_64.rpm
-sudo dnf install ./easy-video-compressor-0.3.6-1.x86_64.rpm   # or: sudo zypper install ./easy-video-compressor-0.3.6-1.x86_64.rpm
+curl -LO https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor-0.3.7-1.x86_64.rpm
+sudo dnf install ./easy-video-compressor-0.3.7-1.x86_64.rpm   # or: sudo zypper install ./easy-video-compressor-0.3.7-1.x86_64.rpm
 ```
 
 ### Bare binary
@@ -171,7 +183,7 @@ sudo dnf install ./easy-video-compressor-0.3.6-1.x86_64.rpm   # or: sudo zypper 
 (no install, needs Qt6 + Multimedia + ffmpeg present):
 
 ```bash
-curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.6/easy-video-compressor-x86_64-linux-gnu
+curl -L -o easy-video-compressor https://depoa.julien68.fr/Linuxon/easy-video-compressor/releases/download/v0.3.7/easy-video-compressor-x86_64-linux-gnu
 chmod +x easy-video-compressor
 ./easy-video-compressor
 ```

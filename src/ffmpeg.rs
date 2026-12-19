@@ -5,6 +5,7 @@
 //! testables sans GUI ; les fonctions qui lancent des processus sont
 //! minces et testables via un `--selftest` CLI.
 
+use std::path::Path;
 use std::process::Command;
 
 /// Informations sondeées sur un fichier vidéo.
@@ -306,13 +307,66 @@ pub fn scale_filter_for(w: u32, h: Option<u32>, keep_ratio: bool, gpu: GpuBacken
     }
 }
 
+/// La sortie est-elle un conteneur WebM ? (encodeurs VP9/Opus imposés)
+pub fn output_is_webm(output: &str) -> bool {
+    Path::new(output)
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("webm"))
+        .unwrap_or(false)
+}
+
+/// Le codec vidéo `codec` (nom ffprobe, ex. « h264 ») peut-il être COPIÉ
+/// sans réencodage dans un conteneur `ext` (extension minuscule, sans point) ?
+/// Listes vérifiées avec ffmpeg 7 (muxers par conteneur). Un codec hors liste
+/// renvoie false : l'appelant retombe sur le ré-encodage, jamais sur un échec.
+pub fn video_codec_fits(codec: &str, ext: &str) -> bool {
+    match ext {
+        "mp4" | "mov" | "m4v" => {
+            matches!(codec, "h264" | "hevc" | "mpeg4" | "mpeg2video" | "vp9" | "av1")
+        }
+        "mkv" => matches!(
+            codec,
+            "h264" | "hevc" | "mpeg4" | "mpeg2video" | "mpeg1video" | "vp8" | "vp9" | "av1" | "theora"
+        ),
+        "webm" => matches!(codec, "vp8" | "vp9" | "av1"),
+        "avi" => matches!(codec, "h264" | "mpeg4" | "mpeg2video" | "dvvideo"),
+        "ts" => matches!(codec, "h264" | "hevc" | "mpeg2video" | "mpeg4"),
+        _ => false,
+    }
+}
+
+/// Idem [`video_codec_fits`] pour la piste audio.
+pub fn audio_codec_fits(codec: &str, ext: &str) -> bool {
+    match ext {
+        "mp4" | "mov" | "m4v" => {
+            matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "alac" | "flac" | "opus")
+        }
+        "mkv" => matches!(
+            codec,
+            "aac" | "mp3" | "ac3" | "eac3" | "opus" | "vorbis" | "flac" | "dts" | "pcm_s16le"
+                | "pcm_s16be" | "pcm_s24le" | "pcm_mulaw" | "pcm_alaw"
+        ),
+        "webm" => matches!(codec, "opus" | "vorbis"),
+        "avi" => matches!(
+            codec,
+            "aac" | "mp3" | "ac3" | "pcm_s16le" | "pcm_s16be" | "pcm_s24le" | "pcm_mulaw" | "pcm_alaw"
+        ),
+        "ts" => matches!(codec, "aac" | "mp3" | "ac3" | "opus"),
+        _ => false,
+    }
+}
+
 /// Construit la commande ffmpeg avec un débit vidéo cible explicite.
 /// `video_bitrate_bps = 0` → débit libre (qualité constante, CRF par défaut).
 pub fn build_encode_cmd_with_bitrate(opts: &EncodeOptions, video_bitrate_bps: u64) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-stats"]);
+    // WebM : VP9 + Opus LOGICIELS imposés — les encodeurs GPU (h264/hevc)
+    // ne peuvent pas écrire du webm et libvpx ignore -preset.
+    let webm = output_is_webm(&opts.output);
+    let gpu = if webm { GpuBackend::Cpu } else { opts.gpu };
     // VAAPI : décodage ET sortie décodeur sur le GPU (zéro copie hôte).
-    if opts.gpu == GpuBackend::Vaapi {
+    if gpu == GpuBackend::Vaapi {
         cmd.args(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]);
     }
     cmd.args(["-i"]);
@@ -320,7 +374,7 @@ pub fn build_encode_cmd_with_bitrate(opts: &EncodeOptions, video_bitrate_bps: u6
 
     let mut filters: Vec<String> = Vec::new();
     if let Some((w, h)) = opts.resolution {
-        if let Some(f) = scale_filter_for(w, Some(h), opts.keep_ratio, opts.gpu) {
+        if let Some(f) = scale_filter_for(w, Some(h), opts.keep_ratio, gpu) {
             filters.push(f);
         }
     }
@@ -331,12 +385,20 @@ pub fn build_encode_cmd_with_bitrate(opts: &EncodeOptions, video_bitrate_bps: u6
         cmd.args(["-vf", &filters.join(",")]);
     }
 
-    cmd.args(opts.gpu.encoder_args(video_bitrate_bps));
-    if opts.gpu == GpuBackend::Cpu {
-        cmd.args(["-preset", &opts.preset]);
+    if webm {
+        cmd.args(["-c:v", "libvpx-vp9"]);
+        if video_bitrate_bps > 0 {
+            cmd.args(["-b:v", &format!("{}k", video_bitrate_bps / 1000)]);
+        }
+        // WebM : seuls Opus/Vorbis sont acceptés par le muxer (pas AAC).
+        cmd.args(["-c:a", "libopus", "-b:a", &format!("{}k", opts.audio_kbps)]);
+    } else {
+        cmd.args(opts.gpu.encoder_args(video_bitrate_bps));
+        if opts.gpu == GpuBackend::Cpu {
+            cmd.args(["-preset", &opts.preset]);
+        }
+        cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", opts.audio_kbps)]);
     }
-
-    cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", opts.audio_kbps)]);
     cmd.arg(&opts.output);
     cmd
 }
@@ -353,8 +415,11 @@ pub fn build_cut_encode_cmd_with_bitrate(
 ) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-stats"]);
+    // WebM : VP9 + Opus logiciels imposés (cf. build_encode_cmd_with_bitrate).
+    let webm = output_is_webm(&opts.output);
+    let gpu = if webm { GpuBackend::Cpu } else { opts.gpu };
     // VAAPI : décodage ET sortie décodeur sur le GPU (avant l'entrée).
-    if opts.gpu == GpuBackend::Vaapi {
+    if gpu == GpuBackend::Vaapi {
         cmd.args(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]);
     }
     // IMPORTANT : `-i` AVANT `-filter_complex`/`-map` (sinon « Output file
@@ -367,19 +432,29 @@ pub fn build_cut_encode_cmd_with_bitrate(
         opts.resolution,
         opts.keep_ratio,
         opts.fps,
-        opts.gpu,
+        gpu,
     );
     cmd.args(["-filter_complex", &cf.filter_complex]);
     cmd.args(["-map", &cf.video_label]);
     if let Some(ref al) = cf.audio_label {
         cmd.args(["-map", al]);
     }
-    cmd.args(opts.gpu.encoder_args(video_bitrate_bps));
-    if opts.gpu == GpuBackend::Cpu {
-        cmd.args(["-preset", &opts.preset]);
-    }
-    if has_audio {
-        cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", opts.audio_kbps)]);
+    if webm {
+        cmd.args(["-c:v", "libvpx-vp9"]);
+        if video_bitrate_bps > 0 {
+            cmd.args(["-b:v", &format!("{}k", video_bitrate_bps / 1000)]);
+        }
+        if has_audio {
+            cmd.args(["-c:a", "libopus", "-b:a", &format!("{}k", opts.audio_kbps)]);
+        }
+    } else {
+        cmd.args(opts.gpu.encoder_args(video_bitrate_bps));
+        if opts.gpu == GpuBackend::Cpu {
+            cmd.args(["-preset", &opts.preset]);
+        }
+        if has_audio {
+            cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", opts.audio_kbps)]);
+        }
     }
     cmd.arg(&opts.output);
     cmd
@@ -870,5 +945,78 @@ mod tests {
         assert!((s.duration() - 3.0).abs() < 0.001);
         let inv = Segment { start: 5.0, end: 2.0 };
         assert_eq!(inv.duration(), 0.0);
+    }
+
+    #[test]
+    fn test_output_is_webm() {
+        assert!(output_is_webm("/tmp/out.webm"));
+        assert!(output_is_webm("out.WEBM"));
+        assert!(!output_is_webm("/tmp/out.mp4"));
+        assert!(!output_is_webm("sans_extension"));
+    }
+
+    #[test]
+    fn test_codec_fits() {
+        // Vidéos : copiables dans mp4/mkv, pas dans webm/avi.
+        assert!(video_codec_fits("h264", "mp4"));
+        assert!(video_codec_fits("hevc", "mkv"));
+        assert!(video_codec_fits("vp9", "webm"));
+        assert!(video_codec_fits("av1", "webm"));
+        assert!(!video_codec_fits("h264", "webm"));
+        assert!(!video_codec_fits("vp9", "avi"));
+        assert!(!video_codec_fits("h264", "inconnu"));
+        // Audios : webm n'accepte qu'Opus/Vorbis.
+        assert!(audio_codec_fits("aac", "mp4"));
+        assert!(audio_codec_fits("opus", "webm"));
+        assert!(audio_codec_fits("vorbis", "webm"));
+        assert!(!audio_codec_fits("aac", "webm"));
+        assert!(!audio_codec_fits("opus", "avi"));
+        assert!(!audio_codec_fits("flac", "ts"));
+    }
+
+    #[test]
+    fn test_encode_cmd_webm_vp9_opus() {
+        let opts = EncodeOptions {
+            input: "in.mp4".into(),
+            output: "out.webm".into(),
+            resolution: Some((1280, 720)),
+            keep_ratio: true,
+            fps: None,
+            audio_kbps: 128,
+            preset: "medium".into(),
+            // Moteur GPU demandé : WebM impose le logiciel (VP9/Opus).
+            gpu: GpuBackend::Vaapi,
+        };
+        let cmd = build_encode_cmd_with_bitrate(&opts, 1_000_000);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libvpx-vp9"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "libopus"]));
+        assert!(args.windows(2).any(|w| w == ["-b:v", "1000k"]));
+        // Ni hwaccel GPU, ni preset x264 (libvpx ne le connaît pas).
+        assert!(!args.contains(&"-hwaccel".to_string()));
+        assert!(!args.contains(&"-preset".to_string()));
+        // Échelle logicielle (frames système, pas de surfaces GPU).
+        assert!(args.windows(2).any(|w| w == ["-vf", "scale=1280:-2"]));
+    }
+
+    #[test]
+    fn test_cut_encode_cmd_webm() {
+        let opts = EncodeOptions {
+            input: "in.mp4".into(),
+            output: "out.webm".into(),
+            resolution: None,
+            keep_ratio: true,
+            fps: None,
+            audio_kbps: 128,
+            preset: "medium".into(),
+            gpu: GpuBackend::Cpu,
+        };
+        let segs = [Segment { start: 1.0, end: 3.0 }];
+        let cmd = build_cut_encode_cmd_with_bitrate(&opts, 0, &segs, true);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libvpx-vp9"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "libopus"]));
+        // Débit libre (0) : pas de -b:v.
+        assert!(!args.contains(&"-b:v".to_string()));
     }
 }

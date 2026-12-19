@@ -18,7 +18,7 @@ import time
 ROOT = os.path.dirname(os.path.abspath(__file__))
 NAME = "easy-video-compressor"
 APPID = "fr.julien68.EasyVideoCompressor"
-VERSION = "0.3.6"
+VERSION = "0.3.7"
 DEB_REV = "1"
 RPM_RELEASE = "1"
 ARCH_DEB = "amd64"

@@ -37,6 +37,18 @@ pub mod qtbridge {
         /// 1 si en lecture, 0 sinon.
         fn player_is_playing(h: usize) -> i32;
 
+        /// Crée la barre des segments à conserver (bandeau vert au-dessus du
+        /// slider de position, onglet Couper) et l'embarque dans le widget
+        /// conteneur `container`. Renvoie la poignée opaque.
+        fn segment_bar_create(container: usize) -> usize;
+
+        /// Met à jour les segments : bornes [début, fin, …] en ms + durée du
+        /// média (ms).
+        fn segment_bar_set(h: usize, bounds_ms: &[f64], duration_ms: f64);
+
+        /// Marqueur de position de lecture (ms).
+        fn segment_bar_set_position(h: usize, pos_ms: f64);
+
         /// Installe le guard de fermeture : avertissement + annulation de la
         /// fermeture si une tâche ffmpeg est en cours. `busy_fn` / `cancel_fn`
         /// sont des pointeurs de fonction bruts (les Arc restent vivants

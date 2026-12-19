@@ -136,6 +136,112 @@ inline int player_is_playing(uintptr_t h) {
 }
 
 // ---------------------------------------------------------------------------
+// Barre des segments à conserver (onglet « Couper ») : bandeau situé au-dessus
+// du slider de position du lecteur. Les passages retenus y sont dessinés en
+// vert, la position de lecture par un marqueur blanc. qtrs ne permet aucun
+// dessin personnalisé : le widget est implémenté ici (paintEvent).
+// ---------------------------------------------------------------------------
+
+#include <QColor>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QPen>
+#include <QPointF>
+#include <QRectF>
+#include <QSizePolicy>
+#include <QVector>
+
+class EvcSegmentBar : public QWidget {
+public:
+    EvcSegmentBar() {
+        setFixedHeight(16);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+    /// Bornes [début, fin, début, fin, …] en ms + durée du média (ms).
+    void set_segments(const QVector<double>& bounds_ms, double duration_ms) {
+        bounds_ = bounds_ms;
+        duration_ = duration_ms;
+        update();
+    }
+    /// Position de lecture (ms) : marqueur blanc.
+    void set_position(double pos_ms) {
+        pos_ = pos_ms;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        const int w = width();
+        const int h = height();
+        p.fillRect(rect(), QColor(45, 45, 50));
+        if (duration_ > 0.0 && w > 0) {
+            // Passages à conserver : rectangles verts.
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(76, 175, 80));
+            for (int i = 0; i + 1 < bounds_.size(); i += 2) {
+                const double x1 = bounds_[i] / duration_ * w;
+                const double x2 = bounds_[i + 1] / duration_ * w;
+                if (x2 > x1) {
+                    p.drawRect(QRectF(x1, 1.0, x2 - x1, h - 2.0));
+                }
+            }
+            // Marqueur de position de lecture.
+            const double x = pos_ / duration_ * w;
+            if (x >= 0.0 && x <= w) {
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(QColor(255, 255, 255), 2.0));
+                p.drawLine(QPointF(x, 0.0), QPointF(x, h));
+            }
+        }
+        // Bordure.
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(90, 90, 95), 1.0));
+        p.drawRect(rect().adjusted(0, 0, -1, -1));
+    }
+
+private:
+    QVector<double> bounds_;
+    double duration_ = 0.0;
+    double pos_ = 0.0;
+};
+
+/// Crée la barre des segments et l'embarque dans le widget conteneur
+/// `container` (layout vertical à marges nulles, comme embed_video_widget).
+inline uintptr_t segment_bar_create(uintptr_t container) {
+    auto* w = new EvcSegmentBar();
+    auto* c = reinterpret_cast<QWidget*>(container);
+    if (c) {
+        auto* lay = new QVBoxLayout(c);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->addWidget(w);
+    }
+    return reinterpret_cast<uintptr_t>(w);
+}
+
+/// Met à jour les segments (bornes [début, fin, …] en ms) et la durée (ms).
+inline void segment_bar_set(uintptr_t h, rust::Slice<const double> bounds_ms, double duration_ms) {
+    auto* b = reinterpret_cast<EvcSegmentBar*>(h);
+    if (!b) {
+        return;
+    }
+    QVector<double> v;
+    v.reserve(static_cast<int>(bounds_ms.size()));
+    for (double d : bounds_ms) {
+        v.push_back(d);
+    }
+    b->set_segments(v, duration_ms);
+}
+
+/// Met à jour le marqueur de position de lecture (ms).
+inline void segment_bar_set_position(uintptr_t h, double pos_ms) {
+    auto* b = reinterpret_cast<EvcSegmentBar*>(h);
+    if (b) {
+        b->set_position(pos_ms);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Guard de fermeture : avertissement si une tâche ffmpeg est en cours.
 //
 // qtrs 0.5.9 n'expose ni closeEvent ni les signaux QApplication. On installe
