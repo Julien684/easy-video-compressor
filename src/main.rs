@@ -2,7 +2,8 @@
 //!
 //! Deux fonctions :
 //!  - Ré-encoder une vidéo vers une TAILLE CIBLE (débit ajusté automatiquement),
-//!    avec choix de la RÉSOLUTION et des FPS.
+//!    avec choix de la RÉSOLUTION et des FPS, et éventuellement la DÉCOUPE
+//!    (passages à conserver) définie dans l'onglet Couper.
 //!  - Couper des scènes via un lecteur vidéo embarqué (Qt Multimedia,
 //!    micro-bridge cxx) et une sélection de passages à conserver.
 //!
@@ -248,6 +249,9 @@ struct EncodeParams {
     preset: String,
     /// Étiquette du moteur d'encodage (« CPU (libx264) », « VAAPI (…) »…).
     gpu: String,
+    /// Passages à conserver (onglet Couper) à n'encoder QUE ceux-ci.
+    /// Vide = encoder la vidéo entière.
+    segments: Vec<Segment>,
 }
 
 /// Paramètres de découpe, idem.
@@ -292,6 +296,9 @@ struct AppState {
     use_ratio: RefCell<bool>,
     /// Moteur d'encodage choisi (« CPU (libx264) », « VAAPI (…) »…).
     gpu: RefCell<String>,
+    /// Case « Découpe » de l'onglet Compresser : n'encoder que les passages
+    /// à conserver définis dans l'onglet Couper.
+    use_cut: RefCell<bool>,
     /// Dimensions source (pour la hauteur dynamique du ratio).
     src_dims: RefCell<Option<(u32, u32)>>,
     /// Dernière valeur du champ largeur vue par la pompe (détection de changement).
@@ -337,6 +344,8 @@ struct AppState {
     gpu_ptr: RefCell<Option<*mut ffi::QComboBox>>,
     /// Case « Forcer la résolution » (cochée programmatiquement par un préréglage).
     cb_res_ptr: RefCell<Option<*mut ffi::QCheckBox>>,
+    /// Case « Découpe » de l'onglet Compresser.
+    cb_cut_ptr: RefCell<Option<*mut ffi::QCheckBox>>,
     start_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     end_ptr: RefCell<Option<*mut ffi::QLineEdit>>,
     seek_slider_ptr: RefCell<Option<*mut ffi::QSlider>>,
@@ -355,6 +364,7 @@ impl AppState {
             use_fps: RefCell::new(false),
             use_ratio: RefCell::new(true),
             gpu: RefCell::new("CPU (libx264)".to_string()),
+            use_cut: RefCell::new(false),
             src_dims: RefCell::new(None),
             last_width: RefCell::new(String::new()),
             cut_segments: RefCell::new(Vec::new()),
@@ -382,6 +392,7 @@ impl AppState {
             res_preset_ptr: RefCell::new(None),
             gpu_ptr: RefCell::new(None),
             cb_res_ptr: RefCell::new(None),
+            cb_cut_ptr: RefCell::new(None),
             start_ptr: RefCell::new(None),
             end_ptr: RefCell::new(None),
             seek_slider_ptr: RefCell::new(None),
@@ -432,6 +443,16 @@ impl AppState {
                 for l in &labels {
                     let_cxx_string!(c = l.clone());
                     ffi::QListWidget_addItem(ptr, &c);
+                }
+            }
+        }
+        // Sync la case « Découpe » de l'onglet Compresser : activée seulement
+        // s'il existe des passages ; décochée si la liste devient vide.
+        if let Some(ptr) = *self.cb_cut_ptr.borrow() {
+            unsafe {
+                ffi::QWidget_setEnabled(ffi::toQWidget_QCheckBox(ptr), !segs.is_empty());
+                if segs.is_empty() {
+                    ffi::QCheckBox_setChecked(ptr, false);
                 }
             }
         }
@@ -570,10 +591,25 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
             return;
         }
 
+        // Découpe demandée : la durée utile est la somme des segments —
+        // c'est elle qui sert au calcul du débit cible et à la progression.
+        let cutting = !p.segments.is_empty();
+        let eff_duration = if cutting {
+            p.segments.iter().map(|s| s.duration()).sum::<f64>()
+        } else {
+            duration
+        };
+        if eff_duration <= 0.0 {
+            *busy.lock().unwrap() = false;
+            let _ = tx.send(WorkerMsg::Done(false, "Les passages à conserver ne définissent aucune durée valide.".to_string()));
+            return;
+        }
+        let has_audio = !probe.audio_codec.is_empty();
+
         let video_bitrate = if p.use_target {
             match p.target_mb {
                 Some(mb) if mb > 0.0 => {
-                    ffmpeg::target_video_bitrate((mb * 1_000_000.0) as u64, duration, p.audio_kbps)
+                    ffmpeg::target_video_bitrate((mb * 1_000_000.0) as u64, eff_duration, p.audio_kbps)
                 }
                 _ => 0,
             }
@@ -603,7 +639,11 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
             ));
         }
 
-        let mut cmd = ffmpeg::build_encode_cmd_with_bitrate(&opts, video_bitrate);
+        let mut cmd = if cutting {
+            ffmpeg::build_cut_encode_cmd_with_bitrate(&opts, video_bitrate, &p.segments, has_audio)
+        } else {
+            ffmpeg::build_encode_cmd_with_bitrate(&opts, video_bitrate)
+        };
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
@@ -632,11 +672,13 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
                     Ok(l) => {
                         if let Some(v) = l.strip_prefix("out_time_ms=") {
                             if let Ok(us) = v.parse::<f64>() {
-                                let frac = (us / 1_000_000.0) / duration;
+                                let frac = (us / 1_000_000.0) / eff_duration;
                                 let frac = frac.clamp(0.0, 0.99);
                                 let eta = eta_tracker.observe(frac);
+                                let label = if cutting { "Découpe + encodage" } else { "Encodage" };
                                 let mut status = format!(
-                                    "Encodage… {:.0}% — {} écoulées",
+                                    "{}… {:.0}% — {} écoulées",
+                                    label,
                                     frac * 100.0,
                                     ffmpeg::format_duration(clock.elapsed().as_secs_f64()),
                                 );
@@ -1092,6 +1134,30 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     gf.add(cb_fps);
     gf.add(fps_row_w);
 
+    // -- Groupe découpe (onglet Couper) --
+    // Ré-encode en ne conservant QUE les passages à conserver définis dans
+    // l'onglet Couper (trim/atrim/concat + encodage, en une seule passe).
+    let grp_cut = GroupBox::new("Découpe").build();
+    let mut gc = VBoxLayout::with_parent(&grp_cut);
+    gc.set_spacing(4);
+    let cb_cut = CheckBox::new("Ne ré-encoder que les passages à conserver (définis dans l'onglet Couper)")
+        .on_toggled({
+            let st = Rc::downgrade(&state);
+            move |checked| {
+                if let Some(st) = st.upgrade() {
+                    *st.use_cut.borrow_mut() = checked;
+                }
+            }
+        })
+        .build();
+    let cb_cut_ptr = cb_cut.widget_ptr() as *mut ffi::QCheckBox;
+    *state.cb_cut_ptr.borrow_mut() = Some(cb_cut_ptr);
+    // Désactivée tant qu'aucun passage n'existe (sync par refresh_seg_list).
+    unsafe {
+        ffi::QWidget_setEnabled(ffi::toQWidget_QCheckBox(cb_cut_ptr), false);
+    }
+    gc.add(cb_cut);
+
     // -- Groupe audio & qualité --
     // « && » : Qt interprète « & » comme accélérateur clavier ; échappé, il
     // s'affiche littéralement.
@@ -1170,6 +1236,20 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     st.set_status("Ouvrez d'abord une vidéo.");
                     return;
                 }
+                // Découpe : n'inclure que les passages à conserver de
+                // l'onglet Couper (case « Découpe » cochée) ?
+                let segments = if *st.use_cut.borrow() {
+                    let segs = st.cut_segments.borrow().clone();
+                    if segs.is_empty() {
+                        st.set_status("Aucun passage à conserver : ajoutez-en dans l'onglet Couper, ou décochez « Découpe ».");
+                        return;
+                    }
+                    let mut segs = segs;
+                    segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+                    segs
+                } else {
+                    Vec::new()
+                };
                 // Lit les champs via FFI (règle 29).
                 let (target_s, res_w_s, res_h_s, fps_s, audio_s, preset_s, out_dir_s) = unsafe {
                     (
@@ -1214,6 +1294,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
                     audio_kbps: audio_s.trim().parse().unwrap_or(128),
                     preset: preset_s,
                     gpu: st.gpu.borrow().clone(),
+                    segments,
                 };
                 let _ = st.cmd_tx.send(WorkerCmd::Encode(p));
                 st.set_progress(0.0);
@@ -1239,6 +1320,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     g1.add(grp_target);
     g1.add(grp_res);
     g1.add(grp_fps);
+    g1.add(grp_cut);
     g1.add(grp_audio);
     g1.add(action_row_w);
     g1.add_spacer(Spacer::vertical_expanding());
@@ -1587,6 +1669,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     std::mem::forget(gt);
     std::mem::forget(gr);
     std::mem::forget(gf);
+    std::mem::forget(gc);
     std::mem::forget(ga);
     std::mem::forget(gp);
     std::mem::forget(gs);
@@ -1853,6 +1936,26 @@ fn selftest() {
     println!("TARGET_BITRATE_10MO_10S={}", bps);
     let list = ffmpeg::build_concat_list(&[Segment { start: 1.0, end: 4.0 }], "x.mp4");
     println!("CONCAT_LIST_OK={}", list.contains("inpoint 1.000"));
+    // Découpe + encodage en une passe (onglet Compresser, case « Découpe »).
+    let opts = ffmpeg::EncodeOptions {
+        input: "in.mp4".into(),
+        output: "out.mp4".into(),
+        resolution: None,
+        keep_ratio: true,
+        fps: None,
+        audio_kbps: 128,
+        preset: "medium".into(),
+        gpu: ffmpeg::GpuBackend::Cpu,
+    };
+    let cmd = ffmpeg::build_cut_encode_cmd_with_bitrate(&opts, 1_000_000, &[Segment { start: 1.0, end: 4.0 }], true);
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let j = args.join(" ");
+    println!(
+        "CUT_ENCODE_OK={}",
+        j.contains("trim=start=1.000")
+            && j.contains("atrim=start=1.000")
+            && args.windows(2).any(|w| w == ["-b:v", "1000k"])
+    );
     println!("SELFTEST=OK");
 }
 
@@ -1912,5 +2015,109 @@ mod eta_tests {
         // Affichage: entier sans décimales, sinon deux chiffres.
         assert_eq!(format_quantity(700.0), "700");
         assert_eq!(format_quantity(1.5), "1.50");
+    }
+}
+
+#[cfg(test)]
+mod cut_encode_tests {
+    use super::*;
+
+    /// Génère une vidéo de test (visuel + son) via ffmpeg. true si succès.
+    fn generate_test_video(path: &str) -> bool {
+        Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac",
+                "-shortest",
+                path,
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Attend un WorkerMsg::Done dans la limite de `timeout`.
+    /// (try_recv + sleep : `recv_timeout` renvoie désormais un type d'erreur
+    /// du module mpmc instable de std sur rustc 1.99 — inutilisable nommément.)
+    fn wait_done(rx: &Receiver<WorkerMsg>, timeout: Duration) -> Option<(bool, String)> {
+        let start = Instant::now();
+        loop {
+            match rx.try_recv() {
+                Ok(WorkerMsg::Done(ok, msg)) => return Some((ok, msg)),
+                Ok(_) => {}
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {
+                    if start.elapsed() > timeout {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    /// E2E : découpe (2 passages) + ré-encodage avec taille cible via le
+    /// worker. Vérifie que la sortie existe, dure ~la somme des segments et
+    /// CONSERVE la piste audio (régression du « son non conservé à la
+    /// découpe »). Ignéré si ffmpeg est absent.
+    #[test]
+    fn cut_encode_e2e_garde_audio() {
+        let (ff, _) = ffmpeg::tools_available();
+        if !ff {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let src = dir.join("evc_cut_encode_src.mp4");
+        let out = dir.join("evc_cut_encode_out.mp4");
+        let src_s = src.to_string_lossy().to_string();
+        let out_s = out.to_string_lossy().to_string();
+        assert!(generate_test_video(&src_s), "génération de la vidéo de test échouée");
+        let _ = std::fs::remove_file(&out);
+
+        let (tx, rx) = channel::<WorkerMsg>();
+        let busy = Arc::new(Mutex::new(false));
+        let cancel = Arc::new(Mutex::new(false));
+        let p = EncodeParams {
+            input: src_s.clone(),
+            output: out_s.clone(),
+            target_mb: Some(1.0),
+            target_text: "1 Mo".to_string(),
+            use_target: true,
+            use_res: false,
+            use_fps: false,
+            res_w: None,
+            res_h: None,
+            fps: None,
+            keep_ratio: true,
+            audio_kbps: 128,
+            preset: "ultrafast".to_string(),
+            gpu: "CPU (libx264)".to_string(),
+            segments: vec![
+                Segment { start: 1.0, end: 3.0 },
+                Segment { start: 4.0, end: 5.5 },
+            ],
+        };
+        run_encode(p, tx, busy.clone(), cancel);
+        let (ok, msg) =
+            wait_done(&rx, Duration::from_secs(180)).expect("aucun WorkerMsg::Done reçu");
+        assert!(ok, "échec inattendu : {}", msg);
+        assert!(out.exists(), "fichier de sortie absent");
+
+        // Durée ≈ 2 + 1.5 = 3.5 s (marge conteneur/audio).
+        let probe = Probe::probe(&out_s).expect("sonde de la sortie");
+        assert!(
+            (probe.duration_s - 3.5).abs() < 0.6,
+            "durée inattendue : {} s",
+            probe.duration_s
+        );
+        // Régression : la piste audio doit être conservée.
+        assert!(!probe.audio_codec.is_empty(), "piste audio perdue dans la sortie");
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 }
