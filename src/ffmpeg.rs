@@ -29,7 +29,9 @@ impl Probe {
                 "-v", "error",
                 "-show_entries",
                 "format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate",
-                "-of", "default=noprint_wrappers=1",
+                // Wrappers `[STREAM]`/`[FORMAT]` conservés : le parseur
+                // sectionne la sortie (l'ordre des clés y est libre).
+                "-of", "default",
                 path,
             ])
             .output()
@@ -43,12 +45,30 @@ impl Probe {
 }
 
 /// Analyse la sortie de `ffprobe -of default`. Fonction pure (testable).
+///
+/// Insensible à l'ordre des clés : ffprobe 7.x émet `codec_name=` AVANT
+/// `codec_type=` dans chaque bloc `[STREAM]`, donc le nom est mis en attente
+/// jusqu'à ce que son type soit connu. Les sections `[STREAM]`/`[FORMAT]`
+/// (présentes avec `-of default`) délimitent chaque flux ; la sortie plate
+/// sans wrappers (ancien format) reste gérée.
 pub fn parse_probe(text: &str) -> Option<Probe> {
     let mut p = Probe::default();
     let mut have_video = false;
-    let mut have_audio = false;
+    // Type du flux courant (remis à zéro à chaque `[STREAM]`) et nom de codec
+    // reçu avant son type.
+    let mut cur_type: Option<&str> = None;
+    let mut pending_name: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
+        match line {
+            "[STREAM]" | "[/STREAM]" => {
+                cur_type = None;
+                pending_name = None;
+                continue;
+            }
+            "[FORMAT]" | "[/FORMAT]" => continue,
+            _ => {}
+        }
         if let Some(v) = line.strip_prefix("duration=") {
             p.duration_s = v.parse().unwrap_or(0.0);
         } else if let Some(v) = line.strip_prefix("size=") {
@@ -56,17 +76,26 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
         } else if let Some(v) = line.strip_prefix("bit_rate=") {
             p.bitrate_bps = v.parse().unwrap_or(0);
         } else if let Some(v) = line.strip_prefix("codec_type=") {
-            match v {
-                "video" => have_video = true,
-                "audio" => have_audio = true,
-                _ => {}
+            if v == "video" {
+                have_video = true;
+            }
+            cur_type = Some(v);
+            // Type arrivé après le nom : on assigne le nom en attente.
+            if let Some(name) = pending_name.take() {
+                assign_codec(&mut p, v, &name);
             }
         } else if let Some(v) = line.strip_prefix("codec_name=") {
-            // Le premier codec_name est la vidéo (ffmpeg liste la vidéo d'abord).
-            if have_video && p.video_codec.is_empty() {
-                p.video_codec = v.to_string();
-            } else if have_audio && p.audio_codec.is_empty() {
-                p.audio_codec = v.to_string();
+            // Nom arrivé avant le type (ou type déjà saturé : nouveau flux
+            // sans wrapper) : on l'assigne si le type est connu et sa case
+            // libre, sinon on le met en attente.
+            let slot_free = match cur_type {
+                Some("video") => p.video_codec.is_empty(),
+                Some("audio") => p.audio_codec.is_empty(),
+                _ => false,
+            };
+            match cur_type {
+                Some(t) if slot_free => assign_codec(&mut p, t, v),
+                _ => pending_name = Some(v.to_string()),
             }
         } else if let Some(v) = line.strip_prefix("width=") {
             p.width = v.parse().unwrap_or(0);
@@ -87,6 +116,15 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
         return None;
     }
     Some(p)
+}
+
+/// Assigne un nom de codec à la case vidéo ou audio (premier gagnant).
+fn assign_codec(p: &mut Probe, kind: &str, name: &str) {
+    match kind {
+        "video" if p.video_codec.is_empty() => p.video_codec = name.to_string(),
+        "audio" if p.audio_codec.is_empty() => p.audio_codec = name.to_string(),
+        _ => {}
+    }
 }
 
 /// Analyse un ratio ffmpeg (`30000/1001`, `25`, `0`). Fonction pure.
@@ -303,6 +341,50 @@ pub fn build_encode_cmd_with_bitrate(opts: &EncodeOptions, video_bitrate_bps: u6
     cmd
 }
 
+/// Découpe + ré-encodage en une seule passe ffmpeg : ne conserve que les
+/// `segments` (trim/atrim/concat, cf. build_cut_filter), puis encodage avec
+/// le débit cible éventuel. `has_audio` : la source possède-t-elle une piste
+/// audio (à découper aussi) ?
+pub fn build_cut_encode_cmd_with_bitrate(
+    opts: &EncodeOptions,
+    video_bitrate_bps: u64,
+    segments: &[Segment],
+    has_audio: bool,
+) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-stats"]);
+    // VAAPI : décodage ET sortie décodeur sur le GPU (avant l'entrée).
+    if opts.gpu == GpuBackend::Vaapi {
+        cmd.args(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]);
+    }
+    // IMPORTANT : `-i` AVANT `-filter_complex`/`-map` (sinon « Output file
+    // #0 does contain any streams »).
+    cmd.arg("-i");
+    cmd.arg(&opts.input);
+    let cf = build_cut_filter(
+        segments,
+        has_audio,
+        opts.resolution,
+        opts.keep_ratio,
+        opts.fps,
+        opts.gpu,
+    );
+    cmd.args(["-filter_complex", &cf.filter_complex]);
+    cmd.args(["-map", &cf.video_label]);
+    if let Some(ref al) = cf.audio_label {
+        cmd.args(["-map", al]);
+    }
+    cmd.args(opts.gpu.encoder_args(video_bitrate_bps));
+    if opts.gpu == GpuBackend::Cpu {
+        cmd.args(["-preset", &opts.preset]);
+    }
+    if has_audio {
+        cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", opts.audio_kbps)]);
+    }
+    cmd.arg(&opts.output);
+    cmd
+}
+
 /// Un segment de découpe (bornes en secondes).
 #[derive(Debug, Clone, Copy)]
 pub struct Segment {
@@ -356,8 +438,6 @@ pub fn build_cut_filter(
 ) -> CutFilter {
     let n = segments.len();
     let mut parts: Vec<String> = Vec::new();
-    let mut vlabels: Vec<String> = Vec::new();
-    let mut alabels: Vec<String> = Vec::new();
 
     for (i, seg) in segments.iter().enumerate() {
         let s = seg.start;
@@ -365,19 +445,23 @@ pub fn build_cut_filter(
         parts.push(format!(
             "[0:v]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[v{i}]"
         ));
-        vlabels.push(format!("[v{i}]"));
         if has_audio {
             parts.push(format!(
                 "[0:a]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[a{i}]"
             ));
-            alabels.push(format!("[a{i}]"));
         }
     }
 
-    // Concat de tous les segments.
-    let mut concat_inputs: Vec<String> = vlabels.clone();
-    if has_audio {
-        concat_inputs.extend(alabels.clone());
+    // Concat de tous les segments : entrées INTERCALÉES par segment
+    // ([v0][a0][v1][a1]…). `concat` avec `v=1:a=1` attend les flux dans cet
+    // ordre — « toutes les vidéos puis tous les audio » provoque
+    // « Media type mismatch » sur les pads d'entrée.
+    let mut concat_inputs: Vec<String> = Vec::new();
+    for i in 0..n {
+        concat_inputs.push(format!("[v{i}]"));
+        if has_audio {
+            concat_inputs.push(format!("[a{i}]"));
+        }
     }
     let a_flag = if has_audio { 1 } else { 0 };
     let concat_out = if has_audio { "[vc][ac]" } else { "[vc]" };
@@ -444,6 +528,49 @@ mod tests {
         assert_eq!(p.size_bytes, 3025948);
     }
 
+    /// Régression : ffprobe 7.x émet `codec_name=` AVANT `codec_type=` dans
+    /// chaque bloc. Avant le correctif, `audio_codec` restait vide et la
+    /// découpe supprimait la piste audio.
+    #[test]
+    fn test_parse_probe_ffprobe7_name_before_type() {
+        let text = "codec_name=h264\ncodec_type=video\nwidth=640\nheight=480\nr_frame_rate=25/1\navg_frame_rate=25/1\ncodec_name=aac\ncodec_type=audio\nr_frame_rate=0/0\navg_frame_rate=0/0\nduration=12.000000\nsize=420496\nbit_rate=280330\n";
+        let p = parse_probe(text).unwrap();
+        assert_eq!(p.video_codec, "h264");
+        assert_eq!(p.audio_codec, "aac");
+        assert_eq!(p.width, 640);
+        assert_eq!(p.height, 480);
+        assert!((p.fps - 25.0).abs() < 0.001);
+        assert!((p.duration_s - 12.0).abs() < 0.001);
+        assert_eq!(p.size_bytes, 420496);
+        assert_eq!(p.bitrate_bps, 280330);
+    }
+
+    /// Format `-of default` avec wrappers `[STREAM]`/`[FORMAT]` (celui
+    /// réellement produit par l'app depuis le correctif).
+    #[test]
+    fn test_parse_probe_wrapped_sections() {
+        let text = "[STREAM]\ncodec_name=h264\ncodec_type=video\nwidth=1280\nheight=720\nr_frame_rate=30000/1001\navg_frame_rate=30000/1001\n[/STREAM]\n[STREAM]\ncodec_name=aac\ncodec_type=audio\nr_frame_rate=0/0\navg_frame_rate=0/0\n[/STREAM]\n[FORMAT]\nduration=30.500000\nsize=5120000\nbit_rate=1344000\n[/FORMAT]\n";
+        let p = parse_probe(text).unwrap();
+        assert_eq!(p.video_codec, "h264");
+        assert_eq!(p.audio_codec, "aac");
+        assert_eq!(p.width, 1280);
+        assert_eq!(p.height, 720);
+        assert!((p.fps - 29.97).abs() < 0.01);
+        assert!((p.duration_s - 30.5).abs() < 0.001);
+        assert_eq!(p.size_bytes, 5120000);
+        assert_eq!(p.bitrate_bps, 1344000);
+    }
+
+    /// Fichier sans piste audio : `audio_codec` reste vide (la découpe ne
+    /// doit alors pas émettre d'`atrim`).
+    #[test]
+    fn test_parse_probe_video_only() {
+        let text = "[STREAM]\ncodec_name=h264\ncodec_type=video\nwidth=640\nheight=360\nr_frame_rate=25/1\n[/STREAM]\n[FORMAT]\nduration=5.0\n[/FORMAT]\n";
+        let p = parse_probe(text).unwrap();
+        assert_eq!(p.video_codec, "h264");
+        assert!(p.audio_codec.is_empty());
+    }
+
     #[test]
     fn test_parse_probe_no_video() {
         let text = "codec_type=audio\ncodec_name=aac\nduration=5.0\n";
@@ -504,9 +631,29 @@ mod tests {
         let f = build_cut_filter(&segs, true, None, true, None, GpuBackend::Cpu);
         assert!(f.filter_complex.contains("[0:v]trim=start=2.000:end=5.000,setpts=PTS-STARTPTS[v0]"));
         assert!(f.filter_complex.contains("[0:a]atrim=start=2.000:end=5.000,asetpts=PTS-STARTPTS[a0]"));
-        assert!(f.filter_complex.contains("concat=n=1:v=1:a=1[vc][ac]"));
+        // Entrées intercalées par segment : [v0][a0]concat=…
+        assert!(f.filter_complex.contains("[v0][a0]concat=n=1:v=1:a=1[vc][ac]"));
         assert_eq!(f.video_label, "[vc]");
         assert_eq!(f.audio_label, Some("[ac]".to_string()));
+    }
+
+    /// Régression : avec plusieurs segments ET audio, les entrées du concat
+    /// doivent être intercalées ([v0][a0][v1][a1]) — sinon ffmpeg refuse
+    /// (« Media type mismatch »). Bug qui cassait aussi la découpe
+    /// multi-segments avec son.
+    #[test]
+    fn test_build_cut_filter_two_segments_with_audio_interleaved() {
+        let segs = vec![
+            Segment { start: 1.0, end: 3.0 },
+            Segment { start: 4.0, end: 5.5 },
+        ];
+        let f = build_cut_filter(&segs, true, None, true, None, GpuBackend::Cpu);
+        assert!(
+            f.filter_complex
+                .contains("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][ac]"),
+            "filtre : {}",
+            f.filter_complex
+        );
     }
 
     #[test]
@@ -544,6 +691,86 @@ mod tests {
         // VAAPI sans hauteur explicite : pas de mise à l'échelle possible.
         let f = build_cut_filter(&segs, true, None, true, None, GpuBackend::Vaapi);
         assert_eq!(f.video_label, "[vc]");
+    }
+
+    #[test]
+    fn test_cut_encode_cmd_cpu_with_bitrate() {
+        let opts = EncodeOptions {
+            input: "in.mp4".into(),
+            output: "out.mp4".into(),
+            resolution: None,
+            keep_ratio: true,
+            fps: None,
+            audio_kbps: 128,
+            preset: "medium".into(),
+            gpu: GpuBackend::Cpu,
+        };
+        let segs = [Segment { start: 1.0, end: 3.0 }];
+        let cmd = build_cut_encode_cmd_with_bitrate(&opts, 2_000_000, &segs, true);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let j = args.join(" ");
+        // Découpe : trim + atrim (audio présente), mappages explicites.
+        assert!(j.contains("trim=start=1.000:end=3.000"));
+        assert!(j.contains("atrim=start=1.000:end=3.000"));
+        assert!(args.windows(2).any(|w| w == ["-map", "[vc]"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "[ac]"]));
+        // Débit cible + preset CPU + audio ré-encodé.
+        assert!(args.windows(2).any(|w| w == ["-b:v", "2000k"]));
+        assert!(args.windows(2).any(|w| w == ["-preset", "medium"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a", "128k"]));
+        // Pas de -vf (le filter_complex fait tout), pas d'accélération GPU.
+        assert!(!args.contains(&"-vf".to_string()));
+        assert!(!args.contains(&"-hwaccel".to_string()));
+    }
+
+    #[test]
+    fn test_cut_encode_cmd_no_audio() {
+        // Source sans piste audio : pas d'atrim, pas de [ac], pas de -c:a.
+        let opts = EncodeOptions {
+            input: "in.mp4".into(),
+            output: "out.mp4".into(),
+            resolution: Some((640, 480)),
+            keep_ratio: true,
+            fps: None,
+            audio_kbps: 128,
+            preset: "medium".into(),
+            gpu: GpuBackend::Cpu,
+        };
+        let segs = [Segment { start: 0.0, end: 2.0 }];
+        let cmd = build_cut_encode_cmd_with_bitrate(&opts, 0, &segs, false);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let j = args.join(" ");
+        assert!(j.contains("scale=640:-2"));
+        assert!(!j.contains("atrim"));
+        assert!(!args.windows(2).any(|w| w == ["-map", "[ac]"]));
+        assert!(!args.contains(&"-c:a".to_string()));
+        // Débit 0 (pas de taille cible) : pas de -b:v.
+        assert!(!args.contains(&"-b:v".to_string()));
+    }
+
+    #[test]
+    fn test_cut_encode_cmd_vaapi() {
+        // GPU : hwaccel en tête, échelle sur surfaces GPU, débit ciblé.
+        let opts = EncodeOptions {
+            input: "in.mp4".into(),
+            output: "out.mp4".into(),
+            resolution: Some((1280, 720)),
+            keep_ratio: true,
+            fps: None,
+            audio_kbps: 128,
+            preset: "medium".into(),
+            gpu: GpuBackend::Vaapi,
+        };
+        let segs = [Segment { start: 0.0, end: 2.0 }];
+        let cmd = build_cut_encode_cmd_with_bitrate(&opts, 1_500_000, &segs, true);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let j = args.join(" ");
+        assert!(args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+        assert!(j.contains("scale_vaapi=1280:720"));
+        assert!(args.windows(2).any(|w| w == ["-b:v", "1500k"]));
+        // Pas de -preset (option libx264).
+        assert!(!args.contains(&"-preset".to_string()));
     }
 
     #[test]
