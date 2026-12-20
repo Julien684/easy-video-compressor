@@ -2039,7 +2039,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     let cut_action_row_w = row_container();
     let mut cut_action_row = HBoxLayout::with_parent(&cut_action_row_w);
     cut_action_row.set_spacing(8);
-    let btn_cut = PushButton::new("✂ Découper")
+    let btn_cut = PushButton::new("✂ Découper (lossless)")
         .on_clicked({
             let st = Rc::downgrade(&state);
             move || {
@@ -2147,6 +2147,7 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     std::mem::forget(gpu_row);
     std::mem::forget(action_row);
     std::mem::forget(ctrl_row);
+    std::mem::forget(nav_row);
     std::mem::forget(vol_row);
     std::mem::forget(mark_row);
     std::mem::forget(list_row);
