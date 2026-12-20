@@ -20,8 +20,8 @@ SRC_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
 OUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else SRC_DIR
 
 PACKAGE_NAME   = "easy-video-compressor"
-VERSION        = "0.3.8"   # must match version in Cargo.toml
-RELEASE        = 8         # bump on every republish — pisi compares ONLY the release
+VERSION        = "0.3.9"   # must match version in Cargo.toml
+RELEASE        = 9         # bump on every republish — pisi compares ONLY the release
 DIST_RELEASE   = 1
 ARCH           = "x86_64"
 DIST_NAME      = "Solus"
@@ -67,10 +67,11 @@ ratio option with a dynamically updated height, forced FPS, GPU encoding
 bitrate, and a configurable output folder (defaults to the source folder).
 The output format is selectable (Original by default, or MP4, MKV, MOV, AVI,
 TS, WebM - WebM forces software VP9 + Opus encoding). Cut provides an
-embedded video player (play/pause/stop, seek slider, timecode, volume) with
-mark start/end buttons, a green segment bar above the seek slider showing the
-kept parts, navigation arrows to jump to the previous/next segment start or
-end, a segment list, and produces a file containing only the kept segments.
+embedded video player (play/pause/stop, responsive seek slider, timecode on
+the right, volume next to the navigation buttons) with mark start/end
+buttons, a green segment bar above the seek slider showing the kept parts,
+previous/next marker buttons to jump between segment start/end points, a
+segment list, and produces a file containing only the kept segments.
 When possible the cut is lossless (stream copy, no re-encode); otherwise
 segments are re-encoded frame-accurately (trim + concat filter), on CPU or
 GPU. Media processing relies on ffmpeg / ffprobe (auto-detected). The UI is
@@ -91,11 +92,13 @@ dynamiquement, des FPS imposés, un encodage GPU (VAAPI, NVENC, QSV) ou CPU
 dossier de sortie configurable (par défaut celui du fichier source). Le format
 de sortie est sélectionnable (Original par défaut, ou MP4, MKV, MOV, AVI, TS,
 WebM — WebM impose l'encodage logiciel VP9 + Opus). Couper fournit un lecteur
-vidéo embarqué (lecture/pause/stop, slider de position, timecode, volume) avec
-des boutons de marquage début/fin, une barre verte au-dessus du slider de
-position montrant les parties à conserver, des flèches pour passer au début ou
-à la fin du segment précédent ou suivant, une liste de segments, et produit un
-fichier contenant uniquement les passages retenus. Si possible la découpe est
+vidéo embarqué (lecture/pause/stop, slider de position responsive, timecode à
+droite, volume à côté des boutons de navigation) avec des boutons de marquage
+début/fin, une barre verte au-dessus du slider de position montrant les
+parties à conserver, des boutons précédent/suivant pour sauter d'un point de
+repère (début ou fin de segment) au point précédent ou suivant, une liste de
+segments, et produit un fichier contenant uniquement les passages retenus.
+Si possible la découpe est
 lossless (copie des flux, sans réencodage) ; sinon les segments sont
 ré-encodés avec précision (filtre trim + concat), sur CPU ou GPU. Le
 traitement média s'appuie sur ffmpeg / ffprobe (détection automatique).

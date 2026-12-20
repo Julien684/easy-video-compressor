@@ -1211,15 +1211,15 @@ fn row_container() -> Widget {
     Widget::new().build()
 }
 
-/// Bouton de navigation entre les marqueurs de segments (début/fin,
-/// précédent/suivant) pour l'onglet Couper. L'infobulle passe par la FFI :
-/// qtrs n'expose `set_tooltip` que sur `Widget`, pas sur `PushButton`.
-fn make_nav_button(state: &Rc<AppState>, label: &str, tip: &str, dir: i32, which: u8) -> PushButton {
+/// Bouton de navigation entre les marqueurs de segments (précédent/suivant)
+/// pour l'onglet Couper. L'infobulle passe par la FFI : qtrs n'expose
+/// `set_tooltip` que sur `Widget`, pas sur `PushButton`.
+fn make_nav_button(state: &Rc<AppState>, label: &str, tip: &str, dir: i32) -> PushButton {
     let st = Rc::downgrade(state);
     let btn = PushButton::new(label)
         .on_clicked(move || {
             let Some(st) = st.upgrade() else { return };
-            jump_to_marker(&st, dir, which);
+            jump_to_marker(&st, dir);
         })
         .build();
     unsafe {
@@ -1229,11 +1229,11 @@ fn make_nav_button(state: &Rc<AppState>, label: &str, tip: &str, dir: i32, which
     btn
 }
 
-/// Saute le lecteur au marqueur (début si `which == 0`, fin sinon)
-/// précédent (`dir == -1`) ou suivant (`dir == 1`), en bouclant au-delà des
-/// bornes. Les marqueurs viennent des « Passages à conserver » de l'onglet
-/// Couper ; tolérance de 50 ms pour ignorer un marqueur déjà atteint.
-fn jump_to_marker(state: &Rc<AppState>, dir: i32, which: u8) {
+/// Saute le lecteur au marqueur précédent (`dir == -1`) ou suivant
+/// (`dir == 1`) — début ou fin d'un segment — en bouclant au-delà des bornes.
+/// Les marqueurs viennent des « Passages à conserver » de l'onglet Couper ;
+/// tolérance de 50 ms pour ignorer un marqueur déjà atteint.
+fn jump_to_marker(state: &Rc<AppState>, dir: i32) {
     let h = *state.player.borrow();
     if h == 0 {
         state.set_status("Lecteur indisponible.");
@@ -1245,36 +1245,37 @@ fn jump_to_marker(state: &Rc<AppState>, dir: i32, which: u8) {
         return;
     }
     let pos = player_position(h);
-    let mut marks: Vec<i64> = segs
-        .iter()
-        .map(|s| {
-            if which == 0 {
-                (s.start * 1000.0) as i64
-            } else {
-                (s.end * 1000.0) as i64
-            }
-        })
-        .collect();
+    // Tous les marqueurs (début + fin de chaque segment), triés et dédupliqués.
+    let mut marks: Vec<(i64, bool)> = Vec::new();
+    for s in segs.iter() {
+        marks.push(((s.start * 1000.0) as i64, true));
+        marks.push(((s.end * 1000.0) as i64, false));
+    }
     marks.sort_unstable();
     marks.dedup();
     let target = if dir > 0 {
         marks
             .iter()
-            .find(|&&m| m > pos + 50)
+            .find(|&&(m, _)| m > pos + 50)
             .copied()
             .or_else(|| marks.first().copied())
     } else {
         marks
             .iter()
             .rev()
-            .find(|&&m| m < pos - 50)
+            .find(|&&(m, _)| m < pos - 50)
             .copied()
             .or_else(|| marks.last().copied())
     };
     match target {
-        Some(ms) => {
+        Some((ms, is_start)) => {
             player_seek(h, ms);
-            state.set_status(if which == 0 { "Début de segment." } else { "Fin de segment." });
+            let t = ffmpeg::format_duration(ms as f64 / 1000.0);
+            state.set_status(&format!(
+                "Marqueur {} à {}.",
+                if is_start { "de début" } else { "de fin" },
+                t
+            ));
         }
         None => state.set_status("Aucun marqueur."),
     }
@@ -1871,31 +1872,29 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     ctrl_row.add(btn_stop);
     ctrl_row.add(seek_slider);
     ctrl_row.add(time_label);
-    ctrl_row.add_spacer(Spacer::horizontal_expanding());
+    // Barre de position responsive : elle absorbe l'espace disponible
+    // (SizePolicy::Expanding = 7 : Grow|Shrink|Expand en Qt6) et pousse
+    // l'affichage du temps à droite (plus de spacer en fin de rangée).
+    unsafe {
+        ffi::QWidget_setSizePolicy(seek_ptr as *mut ffi::QWidget, 7, 5);
+    }
     gp.add(ctrl_row_w);
 
-    // Flèches de navigation : sauter au début / à la fin du segment
-    // précédent ou suivant (marqueurs des « Passages à conserver »).
+    // Navigation entre marqueurs : saut au point précédent/suivant (début
+    // ou fin d'un segment), avec bouclage. Le volume est placé à côté de
+    // ces 2 boutons, raccourci à 30 % de sa largeur naturelle (378 px → 113 px).
     let nav_row_w = row_container();
     let mut nav_row = HBoxLayout::with_parent(&nav_row_w);
     nav_row.set_spacing(6);
-    nav_row.add(make_nav_button(
+    let nb0 = make_nav_button(
         &state,
-        "⏮ Début préc.",
-        "Aller au début du segment précédent",
+        "⏮ Précédent",
+        "Aller au marqueur précédent (début ou fin de segment)",
         -1,
-        0,
-    ));
-    nav_row.add(make_nav_button(&state, "Début suiv. ⏭", "Aller au début du segment suivant", 1, 0));
-    nav_row.add(make_nav_button(&state, "⏮ Fin préc.", "Aller à la fin du segment précédent", -1, 1));
-    nav_row.add(make_nav_button(&state, "Fin suiv. ⏭", "Aller à la fin du segment suivant", 1, 1));
-    nav_row.add_spacer(Spacer::horizontal_expanding());
-    gp.add(nav_row_w);
-
-    // Rangée volume.
-    let vol_row_w = row_container();
-    let mut vol_row = HBoxLayout::with_parent(&vol_row_w);
-    vol_row.set_spacing(6);
+    );
+    nav_row.add(nb0);
+    let nb1 = make_nav_button(&state, "Suivant ⏭", "Aller au marqueur suivant (début ou fin de segment)", 1);
+    nav_row.add(nb1);
     let vol_label = Label::new("Volume :").build();
     let vol_slider = Slider::horizontal()
         .range(0, 100)
@@ -1911,10 +1910,13 @@ fn build_ui(state: Rc<AppState>) -> Widget {
         })
         .build();
     vol_slider.set_value(100);
-    vol_row.add(vol_label);
-    vol_row.add(vol_slider);
-    vol_row.add_spacer(Spacer::horizontal_expanding());
-    gp.add(vol_row_w);
+    unsafe {
+        ffi::QWidget_setFixedWidth(vol_slider.widget_ptr() as *mut ffi::QWidget, 113);
+    }
+    nav_row.add(vol_label);
+    nav_row.add(vol_slider);
+    nav_row.add_spacer(Spacer::horizontal_expanding());
+    gp.add(nav_row_w);
 
     // -- Passages à conserver --
     let sel_grp = GroupBox::new("Passages à conserver").build();
@@ -2148,7 +2150,6 @@ fn build_ui(state: Rc<AppState>) -> Widget {
     std::mem::forget(action_row);
     std::mem::forget(ctrl_row);
     std::mem::forget(nav_row);
-    std::mem::forget(vol_row);
     std::mem::forget(mark_row);
     std::mem::forget(list_row);
     std::mem::forget(cut_action_row);
