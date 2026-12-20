@@ -64,14 +64,18 @@ the video bitrate automatically from the duration, with optional forced
 resolution (width), resolution presets (4K, 1080p, 720p, 480p), a keep-aspect-
 ratio option with a dynamically updated height, forced FPS, GPU encoding
 (VAAPI, NVENC, QSV) or CPU (libx264), adjustable quality preset and audio
-bitrate, and a configurable output folder (defaults to the source folder,
-output named [name]-compresser.mp4). Cut provides an embedded video player
-(play/pause/stop, seek slider, timecode, volume) with mark start/end buttons,
-a segment list, and produces a file containing only the kept segments,
-re-encoded frame-accurately (trim + concat filter), on CPU or GPU. Media
-processing relies on ffmpeg / ffprobe (auto-detected). The UI is 100% Qt6
-(qtrs crate). Requires ffmpeg and Qt6 (qt6-base-gui and qt6-multimedia on
-Solus)."""
+bitrate, and a configurable output folder (defaults to the source folder).
+The output format is selectable (Original by default, or MP4, MKV, MOV, AVI,
+TS, WebM - WebM forces software VP9 + Opus encoding). Cut provides an
+embedded video player (play/pause/stop, seek slider, timecode, volume) with
+mark start/end buttons, a green segment bar above the seek slider showing the
+kept parts, navigation arrows to jump to the previous/next segment start or
+end, a segment list, and produces a file containing only the kept segments.
+When possible the cut is lossless (stream copy, no re-encode); otherwise
+segments are re-encoded frame-accurately (trim + concat filter), on CPU or
+GPU. Media processing relies on ffmpeg / ffprobe (auto-detected). The UI is
+100% Qt6 (qtrs crate). Requires ffmpeg and Qt6 (qt6-base-gui and
+qt6-multimedia on Solus)."""
 
 # French metadata — accents preserved (template encodes UTF-8; never passed
 # through an ascii-replace helper).
@@ -84,14 +88,19 @@ résolution imposée (largeur), des préréglages de résolution (4K, 1080p, 720
 480p), une option de conservation du ratio avec hauteur mise à jour
 dynamiquement, des FPS imposés, un encodage GPU (VAAPI, NVENC, QSV) ou CPU
 (libx264), un préréglage de qualité et un débit audio réglables, plus un
-dossier de sortie configurable (par défaut celui du fichier source, sortie
-nommée [nom]-compresser.mp4). Couper fournit un lecteur vidéo embarqué
-(lecture/pause/stop, slider de position, timecode, volume) avec des boutons de
-marquage début/fin, une liste de segments, et produit un fichier contenant
-uniquement les passages retenus, ré-encodés avec précision (filtre trim +
-concat), sur CPU ou GPU. Le traitement média s'appuie sur ffmpeg / ffprobe
-(détection automatique). L'interface est 100 % Qt6 (crate qtrs). Nécessite
-ffmpeg et Qt6 (qt6-base-gui et qt6-multimedia sur Solus)."""
+dossier de sortie configurable (par défaut celui du fichier source). Le format
+de sortie est sélectionnable (Original par défaut, ou MP4, MKV, MOV, AVI, TS,
+WebM — WebM impose l'encodage logiciel VP9 + Opus). Couper fournit un lecteur
+vidéo embarqué (lecture/pause/stop, slider de position, timecode, volume) avec
+des boutons de marquage début/fin, une barre verte au-dessus du slider de
+position montrant les parties à conserver, des flèches pour passer au début ou
+à la fin du segment précédent ou suivant, une liste de segments, et produit un
+fichier contenant uniquement les passages retenus. Si possible la découpe est
+lossless (copie des flux, sans réencodage) ; sinon les segments sont
+ré-encodés avec précision (filtre trim + concat), sur CPU ou GPU. Le
+traitement média s'appuie sur ffmpeg / ffprobe (détection automatique).
+L'interface est 100 % Qt6 (crate qtrs). Nécessite ffmpeg et Qt6
+(qt6-base-gui et qt6-multimedia sur Solus)."""
 
 
 # ──────────────────────────────────────────────────────────────────────────────

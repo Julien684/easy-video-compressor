@@ -31,8 +31,10 @@ DESCRIPTION = (
     "Easy Video Compressor is a simple video re-encoder (Rust / Qt6), a clone "
     "of tinyvid. Compress targets a file size in MB or GB and computes the "
     "video bitrate from the duration, with optional forced resolution, FPS, "
-    "GPU encoding and quality preset. Cut provides an embedded video player "
-    "to keep only the chosen segments. Media processing uses ffmpeg/ffprobe."
+    "GPU encoding and quality preset; output format selectable (MP4, MKV, "
+    "MOV, AVI, TS, WebM). Cut provides an embedded video player with a green "
+    "segment bar and marker navigation arrows, and cuts losslessly (stream "
+    "copy) when possible. Media processing uses ffmpeg/ffprobe."
 )
 
 BIN = os.path.join(ROOT, "target", "release", NAME)
