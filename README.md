@@ -2,6 +2,12 @@
 
 Ré-encodeur vidéo simple — clone de [tinyvid](https://github.com/pedromxavier/tinyvid) en Rust / Qt6.
 
+![Onglet Compresser](assets/screenshot-compresser.png)
+![Onglet Couper](assets/screenshot-couper.png)
+
+*Les captures utilisent **Big Buck Bunny** © 2008 [Blender Foundation](https://peach.blender.org/),
+mis à disposition selon les termes de la [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/).*
+
 Deux fonctions, deux onglets :
 
 - **Compresser** — visez une **taille de fichier cible** (en Mo ou en Go, au choix) : le débit vidéo est
@@ -108,6 +114,12 @@ GPL-3.0-or-later — voir [LICENSE](LICENSE).
 # Easy Video Compressor (English)
 
 Simple video re-encoder — a Rust / Qt6 clone of [tinyvid](https://github.com/pedromxavier/tinyvid).
+
+![Compress tab](assets/screenshot-compresser.png)
+![Cut tab](assets/screenshot-couper.png)
+
+*The screenshots feature **Big Buck Bunny** © 2008 [Blender Foundation](https://peach.blender.org/),
+made available under the [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) license.*
 
 Two features, two tabs:
 
