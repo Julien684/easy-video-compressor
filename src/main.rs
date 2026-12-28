@@ -1316,7 +1316,10 @@ fn jump_to_marker(state: &Rc<AppState>, dir: i32) {
 
 fn build_ui(state: Rc<AppState>) -> Widget {
     let mut window = Widget::new()
-        .title("Easy Video Compressor — ré-encodage & découpe")
+        .title(format!(
+            "Easy Video Compressor {} — ré-encodage & découpe",
+            env!("CARGO_PKG_VERSION")
+        ))
         .size(900, 700)
         .build();
 

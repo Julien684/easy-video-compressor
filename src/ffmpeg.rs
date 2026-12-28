@@ -52,6 +52,12 @@ impl Probe {
 /// jusqu'à ce que son type soit connu. Les sections `[STREAM]`/`[FORMAT]`
 /// (présentes avec `-of default`) délimitent chaque flux ; la sortie plate
 /// sans wrappers (ancien format) reste gérée.
+///
+/// Seuls les champs du PREMIER flux vidéo font foi pour les dimensions et les
+/// FPS : les flux vidéo suivants sont des vignettes annexées (« attached_pic » :
+/// pochettes, miniatures chronométrées) qui portent des valeurs aberrantes
+/// (ex. 90000 FPS pour une pochette mjpeg) et ne doivent pas écraser la vidéo
+/// principale.
 pub fn parse_probe(text: &str) -> Option<Probe> {
     let mut p = Probe::default();
     let mut have_video = false;
@@ -59,12 +65,21 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
     // reçu avant son type.
     let mut cur_type: Option<&str> = None;
     let mut pending_name: Option<String> = None;
+    // Règle du « premier flux vidéo » : les dimensions/FPS ne sont pris que sur
+    // le premier flux vidéo (la vidéo principale). Les vignettes annexées
+    // (« attached_pic ») arrivent ensuite comme des flux vidéo ordinaires avec
+    // des valeurs aberrantes (90000 FPS pour une pochette mjpeg…) — les
+    // ignorer corrige l'affichage « 90000 FPS » et l'écrasement de la
+    // résolution.
+    let mut main_video_seen = false;
+    let mut cur_is_main_video = false;
     for line in text.lines() {
         let line = line.trim();
         match line {
             "[STREAM]" | "[/STREAM]" => {
                 cur_type = None;
                 pending_name = None;
+                cur_is_main_video = false;
                 continue;
             }
             "[FORMAT]" | "[/FORMAT]" => continue,
@@ -79,6 +94,11 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
         } else if let Some(v) = line.strip_prefix("codec_type=") {
             if v == "video" {
                 have_video = true;
+                // Premier flux vidéo : ses dimensions/FPS font foi.
+                cur_is_main_video = !main_video_seen;
+                main_video_seen = true;
+            } else {
+                cur_is_main_video = false;
             }
             cur_type = Some(v);
             // Type arrivé après le nom : on assigne le nom en attente.
@@ -99,16 +119,22 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
                 _ => pending_name = Some(v.to_string()),
             }
         } else if let Some(v) = line.strip_prefix("width=") {
-            p.width = v.parse().unwrap_or(0);
+            if cur_is_main_video {
+                p.width = v.parse().unwrap_or(0);
+            }
         } else if let Some(v) = line.strip_prefix("height=") {
-            p.height = v.parse().unwrap_or(0);
+            if cur_is_main_video {
+                p.height = v.parse().unwrap_or(0);
+            }
         } else if let Some(v) = line.strip_prefix("r_frame_rate=") {
-            let f = parse_ratio(v);
-            if f > 0.0 {
-                p.fps = f;
+            if cur_is_main_video {
+                let f = parse_ratio(v);
+                if f > 0.0 {
+                    p.fps = f;
+                }
             }
         } else if let Some(v) = line.strip_prefix("avg_frame_rate=") {
-            if p.fps <= 0.0 {
+            if cur_is_main_video && p.fps <= 0.0 {
                 p.fps = parse_ratio(v);
             }
         }
@@ -657,6 +683,20 @@ mod tests {
         assert!((p.duration_s - 30.5).abs() < 0.001);
         assert_eq!(p.size_bytes, 5120000);
         assert_eq!(p.bitrate_bps, 1344000);
+    }
+
+    /// Régression « 90000 FPS » : vignette annexée (`attached_pic`, ex. pochette
+    /// mjpeg) listée par ffprobe comme un flux vidéo ordinaire APRÈS la vidéo
+    /// principale — ses valeurs (90000/1) écrasaient FPS et résolution.
+    #[test]
+    fn test_parse_probe_attached_pic_does_not_override() {
+        let text = "[STREAM]\ncodec_name=vp9\ncodec_type=video\nwidth=1280\nheight=720\nr_frame_rate=30/1\navg_frame_rate=30/1\n[/STREAM]\n[STREAM]\ncodec_name=aac\ncodec_type=audio\n[/STREAM]\n[STREAM]\ncodec_name=mjpeg\ncodec_type=video\nwidth=1280\nheight=720\nr_frame_rate=90000/1\navg_frame_rate=90000/1\n[/STREAM]\n[FORMAT]\nduration=1375.526893\nsize=89430383\nbit_rate=520122\n[/FORMAT]\n";
+        let p = parse_probe(text).unwrap();
+        assert_eq!(p.width, 1280);
+        assert_eq!(p.height, 720);
+        assert!((p.fps - 30.0).abs() < 0.001);
+        assert_eq!(p.video_codec, "vp9");
+        assert_eq!(p.audio_codec, "aac");
     }
 
     /// Fichier sans piste audio : `audio_codec` reste vide (la découpe ne
