@@ -743,12 +743,39 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
         }
         let has_audio = !probe.audio_codec.is_empty();
 
+        // Taille cible : l'audio est réservé en premier. S'il ne tient pas
+        // dans le budget (cible petite / durée longue), on le réduit au
+        // maximum possible — sinon le débit vidéo tombait à 0, interprété
+        // comme « pas de cible » → qualité libre → fichier bien plus gros
+        // que la cible (bug « 20 Mo demandés → 199 Mo produits »).
+        let mut eff_audio_kbps = p.audio_kbps;
         let video_bitrate = if p.use_target {
-            match p.target_mb {
-                Some(mb) if mb > 0.0 => {
-                    ffmpeg::target_video_bitrate((mb * 1_000_000.0) as u64, eff_duration, p.audio_kbps)
+            match p.target_mb.filter(|mb| *mb > 0.0) {
+                Some(mb) => {
+                    let target_bytes = (mb * 1_000_000.0) as u64;
+                    if has_audio {
+                        eff_audio_kbps =
+                            ffmpeg::audio_kbps_for_target(target_bytes, eff_duration, p.audio_kbps);
+                        if eff_audio_kbps == 0 {
+                            // Inatteignable même au plancher audio.
+                            *busy.lock().unwrap() = false;
+                            let _ = tx.send(WorkerMsg::Done(
+                                false,
+                                format!(
+                                    "Cible {} inatteignable pour {} : l'audio dépasserait le budget. Augmentez la cible ou réduisez la durée (découpe).",
+                                    p.target_text,
+                                    ffmpeg::format_duration(eff_duration)
+                                ),
+                            ));
+                            return;
+                        }
+                    } else {
+                        eff_audio_kbps = 0;
+                    }
+                    ffmpeg::target_video_bitrate(target_bytes, eff_duration, eff_audio_kbps)
                 }
-                _ => 0,
+                // Case cochée mais champ vide : débit libre, comme avant.
+                None => 0,
             }
         } else {
             0
@@ -760,18 +787,24 @@ fn run_encode(p: EncodeParams, tx: Sender<WorkerMsg>, busy: Arc<Mutex<bool>>, ca
             resolution: if p.use_res { p.res_w.zip(p.res_h) } else { None },
             keep_ratio: p.keep_ratio,
             fps: if p.use_fps { p.fps } else { None },
-            audio_kbps: p.audio_kbps,
+            audio_kbps: eff_audio_kbps,
             preset: p.preset.clone(),
             gpu: ffmpeg::GpuBackend::from_label(&p.gpu),
         };
 
         if video_bitrate > 0 {
+            let audio_note = if eff_audio_kbps < p.audio_kbps {
+                format!(", audio réduit à {} kb/s", eff_audio_kbps)
+            } else {
+                String::new()
+            };
             let _ = tx.send(WorkerMsg::Progress(
                 0.0,
                 format!(
-                    "Débit vidéo calculé : {} (cible {})",
+                    "Débit vidéo calculé : {} (cible {}{})",
                     ffmpeg::format_bitrate(video_bitrate),
-                    p.target_text
+                    p.target_text,
+                    audio_note
                 ),
             ));
         }

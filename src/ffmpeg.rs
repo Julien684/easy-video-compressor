@@ -163,6 +163,29 @@ pub fn target_video_bitrate(target_bytes: u64, duration_s: f64, audio_kbps: u32)
     (video_bits / duration_s) as u64
 }
 
+/// Plancher du débit audio (kb/s) quand une cible très petite l'exige.
+pub const MIN_AUDIO_KBPS: u32 = 32;
+
+/// Débit audio (kb/s) à appliquer pour qu'une taille cible devienne
+/// atteignable : la vidéo reçoit au moins la moitié du budget.
+///
+/// Cas d'usage : cible très petite pour une longue durée — l'audio choisi
+/// dépasse alors le budget et [`target_video_bitrate`] renvoie 0, que
+/// l'appelant interprète comme « pas de cible » (encodage en qualité
+/// libre → fichier bien plus gros que la cible). Retourne 0 si la cible
+/// est inatteignable même au plancher [`MIN_AUDIO_KBPS`]. Fonction pure.
+pub fn audio_kbps_for_target(target_bytes: u64, duration_s: f64, audio_kbps: u32) -> u32 {
+    if duration_s <= 0.0 {
+        return 0;
+    }
+    let total_bits = (target_bytes as f64) * 8.0 * 0.95; // même marge que target_video_bitrate
+    let max_audio_kbps = (total_bits * 0.5 / duration_s / 1000.0) as u32;
+    if max_audio_kbps < MIN_AUDIO_KBPS {
+        return 0;
+    }
+    audio_kbps.min(max_audio_kbps)
+}
+
 /// Formate une durée en `HH:MM:SS` ou `MM:SS`. Fonction pure.
 pub fn format_duration(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
@@ -664,6 +687,34 @@ mod tests {
     #[test]
     fn test_target_bitrate_zero_duration() {
         assert_eq!(target_video_bitrate(10_000_000, 0.0, 128), 0);
+    }
+
+    /// Régression « 20 Mo demandés → 199 Mo produits » : sur une longue
+    /// durée, l'audio choisi peut dépasser le budget cible ; le débit
+    /// vidéo calculé devenait 0 (« pas de cible » → qualité libre).
+    /// `audio_kbps_for_target` doit le ramener sous le budget.
+    #[test]
+    fn test_audio_kbps_for_target_long_video_tiny_goal() {
+        // Cas réel : 1375 s, cible 20 Mo, audio 128 kb/s → budget audio
+        // maximal = 152 Mbit * 0.5 / 1375 s ≈ 55 kb/s.
+        let kb = audio_kbps_for_target(20_000_000, 1375.5, 128);
+        assert!(kb > 0 && kb < 128, "kb={}", kb);
+        // Avec ce débit, la cible redevient atteignable (débit vidéo > 0).
+        let bps = target_video_bitrate(20_000_000, 1375.5, kb);
+        assert!(bps > 0, "bps={}", bps);
+    }
+
+    #[test]
+    fn test_audio_kbps_for_target_ample_goal_unchanged() {
+        // Cible large : l'audio choisi tient, on le conserve tel quel.
+        assert_eq!(audio_kbps_for_target(500_000_000, 60.0, 128), 128);
+    }
+
+    #[test]
+    fn test_audio_kbps_for_target_impossible() {
+        // Cible minuscule pour une durée interminable : inatteignable.
+        assert_eq!(audio_kbps_for_target(100_000, 100_000.0, 128), 0);
+        assert_eq!(audio_kbps_for_target(20_000_000, 0.0, 128), 0);
     }
 
     #[test]
